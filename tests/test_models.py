@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
@@ -19,6 +20,8 @@ from custom_components.currentlink.models import (
     compute_telemetry_interval,
     continue_uptime,
     decode_telemetry_snapshot,
+    trim_rate_window,
+    window_error_rates,
 )
 
 
@@ -452,3 +455,53 @@ class TestPG2400PData:
             telemetry=sample_snapshot_1,
         )
         assert data_active_peer.plc_link_active is True
+
+
+def _blocks_snap(timestamp: float, tx: int, rtx: int, rx: int, err: int) -> TelemetrySnapshot:
+    return replace(
+        _uptime_snap(timestamp, timestamp),
+        g9962_counters={
+            "BLOCKS_TX": tx,
+            "BLOCKS_RTX": rtx,
+            "BLOCKS_RX": rx,
+            "BLOCKS_ERROR_RX": err,
+        },
+    )
+
+
+class TestErrorRateWindow:
+    """Доли ретрансляций и ошибочных блоков считаются по окну в несколько минут."""
+
+    def test_rates_from_first_to_last_snapshot(self) -> None:
+        window = [_blocks_snap(0, 1000, 100, 2000, 400), _blocks_snap(300, 2000, 300, 4000, 1000)]
+        assert window_error_rates(window) == (20.0, 30.0, 300.0)
+
+    def test_needs_two_snapshots_and_a_positive_span(self) -> None:
+        snap = _blocks_snap(0, 1000, 100, 2000, 400)
+        assert window_error_rates([snap]) is None
+        assert window_error_rates([snap, snap]) is None
+
+    def test_missing_counter_gives_none(self) -> None:
+        first = _blocks_snap(0, 1000, 100, 2000, 400)
+        last = replace(_blocks_snap(300, 2000, 300, 4000, 1000), g9962_counters={"BLOCKS_TX": 1})
+        assert window_error_rates([first, last]) is None
+
+    def test_no_blocks_means_zero_rates(self) -> None:
+        snap = _blocks_snap(0, 10, 0, 10, 0)
+        assert window_error_rates([snap, replace(snap, timestamp=300)]) == (0.0, 0.0, 300.0)
+
+    def test_window_keeps_newest_baseline_at_least_min_seconds_old(self) -> None:
+        window: deque[TelemetrySnapshot] = deque()
+        for i in range(0, 40):  # опрос раз в 30 с
+            trim_rate_window(window, _blocks_snap(30.0 * i, i, 0, i, 0), 300.0)
+            span = window[-1].timestamp - window[0].timestamp
+            assert span <= 300.0 + 30.0
+            if i >= 10:
+                assert span >= 300.0
+        assert len(window) == 11  # базовый снимок на 300 с раньше последнего
+
+    def test_young_window_uses_what_it_has(self) -> None:
+        window: deque[TelemetrySnapshot] = deque()
+        for i in range(3):
+            trim_rate_window(window, _blocks_snap(30.0 * i, i, 0, i, 0), 300.0)
+        assert len(window) == 3

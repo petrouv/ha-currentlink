@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import overload
@@ -190,6 +191,21 @@ class TelemetryInterval:
     blocks_error_rx: int
     g9962_deltas: dict[str, int] = field(default_factory=dict)
     master_losses_delta: int = 0
+    # Span of the counters behind retransmission_rate_pct and receive_bler_pct.
+    rate_window_seconds: float = 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class RebootSchedule:
+    """The adapter's own scheduled reboot (System, Reboot, Reboot Schedule)."""
+
+    enabled: bool
+    repeat: int  # 1 every day, 2 every week, 3 every month
+    hour: int
+    minute: int
+    weekday: int  # Sunday 0 ... Saturday 6, used when repeat is 2
+    monthday: int  # 1-28, used when repeat is 3
+    ntp_status: str | None = None  # the schedule only fires if this is "Synchronized"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -215,6 +231,9 @@ class PG2400PData:
     telemetry_interval: TelemetryInterval | None = None
     led_enabled: bool | None = None
     settings: PowerlineSettings | None = None
+    # HTTP requests this integration sent since the adapter's last (detected) boot.
+    requests_since_boot: int | None = None
+    reboot_schedule: RebootSchedule | None = None
 
     @property
     def plc_link_active(self) -> bool:
@@ -409,6 +428,49 @@ def compute_telemetry_interval(
         g9962_deltas=deltas,
         master_losses_delta=master_losses_delta,
     )
+
+
+def trim_rate_window(
+    window: deque[TelemetrySnapshot], curr: TelemetrySnapshot, min_seconds: float
+) -> None:
+    """Append curr and drop snapshots that are no longer needed.
+
+    The baseline is the newest snapshot that is at least min_seconds older than curr,
+    or the oldest one if none is that old yet.
+    """
+    window.append(curr)
+    while len(window) > 2 and curr.timestamp - window[1].timestamp >= min_seconds:
+        window.popleft()
+
+
+def window_error_rates(
+    window: Sequence[TelemetrySnapshot],
+) -> tuple[float | None, float | None, float] | None:
+    """Retransmission and block-error rates from the first to the last snapshot.
+
+    Returns (retransmission_pct, bler_pct, span_seconds), or None if the counters are
+    missing, went backwards or the span is not positive.
+    """
+    if len(window) < 2:
+        return None
+    first, last = window[0], window[-1]
+    span = last.timestamp - first.timestamp
+    if span <= 0 or not first.g9962_counters or not last.g9962_counters:
+        return None
+    deltas: dict[str, int] = {}
+    for key in ("BLOCKS_TX", "BLOCKS_RX", "BLOCKS_RTX", "BLOCKS_ERROR_RX"):
+        before = first.g9962_counters.get(key)
+        after = last.g9962_counters.get(key)
+        if before is None or after is None:
+            return None
+        delta = compute_counter_delta(after, before)
+        if delta is None:
+            return None
+        deltas[key] = delta
+    blocks_tx, blocks_rx = deltas["BLOCKS_TX"], deltas["BLOCKS_RX"]
+    retransmission = deltas["BLOCKS_RTX"] / blocks_tx * 100.0 if blocks_tx > 0 else 0.0
+    bler = deltas["BLOCKS_ERROR_RX"] / blocks_rx * 100.0 if blocks_rx > 0 else 0.0
+    return round(retransmission, 4), round(bler, 4), round(span, 4)
 
 
 def _parse_csv_integers(raw_str: str) -> list[int]:

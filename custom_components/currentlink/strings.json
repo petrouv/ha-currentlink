@@ -109,6 +109,9 @@
       "master_losses": {
         "name": "Domain master losses"
       },
+      "requests_since_boot": {
+        "name": "Requests since adapter boot"
+      },
       "ethernet_errors": {
         "name": "Ethernet interface errors"
       },
@@ -149,6 +152,9 @@
       }
     },
     "switch": {
+      "reboot_schedule": {
+        "name": "Scheduled reboot"
+      },
       "led": {
         "name": "LED indicators"
       },
@@ -165,6 +171,11 @@
       },
       "qos_mode": {
         "name": "QoS mode"
+      }
+    },
+    "time": {
+      "reboot_time": {
+        "name": "Scheduled reboot time"
       }
     },
     "button": {

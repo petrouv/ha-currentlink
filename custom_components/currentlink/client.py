@@ -32,6 +32,7 @@ from .models import (
     PollResult,
     PortStatus,
     PowerlineSettings,
+    RebootSchedule,
     TelemetrySnapshot,
     adapter_rebooted,
     continue_uptime,
@@ -70,6 +71,15 @@ PEER_TX_RATE_KEY = "DIDMNG.GENERAL.TX_BPS"
 # Control keys
 LED_ENABLE_KEY = "TPLINK.LEDSCHEDULE.LED_ENABLE"
 REBOOT_KEY = "SYSTEM.GENERAL.HW_RESET"
+REBOOT_SCHEDULE_KEYS = (
+    "TPLINK.REBOOTSCHEDULE.ENABLE",
+    "TPLINK.REBOOTSCHEDULE.REPEAT",
+    "TPLINK.REBOOTSCHEDULE.HOUR",
+    "TPLINK.REBOOTSCHEDULE.MINUTE",
+    "TPLINK.REBOOTSCHEDULE.WEEKDAY",
+    "TPLINK.REBOOTSCHEDULE.MONTHDAY",
+)
+NTP_STATUS_KEY = "NTP.GENERAL.STATUS"
 
 # Static radio configuration keys
 PHY_MODE_KEY = "PHYMNG.GENERAL.RUNNING_PHYMODE_ID"
@@ -113,6 +123,8 @@ PEER_KEYS: tuple[str, ...] = (PEER_MACS_KEY, PEER_RX_RATE_KEY, PEER_TX_RATE_KEY)
 ALWAYS_READ_KEYS: frozenset[str] = frozenset({"MASTERSELECTION.STATS.INFO"})
 # Pseudo key for the Ethernet port speeds (a POST, read with the slow tier).
 PORT_STATUS_FETCH = "port_status"
+# Pseudo key for the reboot schedule (one GET, read with the slow tier).
+REBOOT_SCHEDULE_FETCH = "reboot_schedule"
 
 _G9962 = "QOS.STATS.G9962"
 _QOS_INFO = "QOS.STATS.INFO"
@@ -125,6 +137,8 @@ _G9962_GROUP = frozenset({_G9962})
 # read on every poll. Uptime also needs G9962: its counters are what reveals a
 # reboot between two readings of the uptime itself.
 ENTITY_FETCH_KEYS: dict[str, frozenset[str]] = {
+    "reboot_schedule": frozenset({REBOOT_SCHEDULE_FETCH}),
+    "reboot_time": frozenset({REBOOT_SCHEDULE_FETCH}),
     "port1_speed": frozenset({PORT_STATUS_FETCH}),
     "port2_speed": frozenset({PORT_STATUS_FETCH}),
     "uptime": frozenset({_QOS_INFO, _G9962}),
@@ -889,6 +903,62 @@ class PG2400PClient:
         """Turn adapter LED status indicators on or off."""
         val = "YES" if enabled else "NO"
         res = await self.post({LED_ENABLE_KEY: val})
+        return res.get("ERROR", ERROR_SUCCESS) == ERROR_SUCCESS
+
+    async def get_reboot_schedule(self) -> RebootSchedule | None:
+        """Read the scheduled-reboot settings and the NTP status in one GET.
+
+        Returns None if the adapter does not answer with every schedule value.
+        """
+        res = await self.query([*REBOOT_SCHEDULE_KEYS, NTP_STATUS_KEY])
+        try:
+            enabled, repeat, hour, minute, weekday, monthday = (
+                res[key].strip() for key in REBOOT_SCHEDULE_KEYS
+            )
+            return RebootSchedule(
+                enabled=enabled.upper() in ("YES", "1", "ON", "TRUE"),
+                repeat=int(repeat),
+                hour=int(hour),
+                minute=int(minute),
+                weekday=int(weekday),
+                monthday=int(monthday),
+                ntp_status=res.get(NTP_STATUS_KEY, "").strip() or None,
+            )
+        except (KeyError, ValueError):
+            return None
+
+    async def set_reboot_schedule(
+        self,
+        current: RebootSchedule,
+        *,
+        enabled: bool | None = None,
+        hour: int | None = None,
+        minute: int | None = None,
+    ) -> bool:
+        """Change the scheduled reboot: the full set of schedule keys is written in one POST.
+
+        Keys that are not given keep their current values (including the repeat mode).
+        """
+        new_hour = current.hour if hour is None else hour
+        new_minute = current.minute if minute is None else minute
+        if not (0 <= new_hour <= 23 and 0 <= new_minute <= 59):
+            raise ValueError(f"Invalid reboot time: {new_hour:02d}:{new_minute:02d}")
+        on = current.enabled if enabled is None else enabled
+        body = dict(
+            zip(
+                REBOOT_SCHEDULE_KEYS,
+                (
+                    "YES" if on else "NO",
+                    str(current.repeat),
+                    str(new_hour),
+                    str(new_minute),
+                    str(current.weekday),
+                    str(current.monthday),
+                ),
+                strict=True,
+            )
+        )
+        res = await self.post(body)
         return res.get("ERROR", ERROR_SUCCESS) == ERROR_SUCCESS
 
     async def get_powerline_settings(self) -> PowerlineSettings:

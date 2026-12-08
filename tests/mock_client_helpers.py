@@ -26,6 +26,9 @@ def bind_real_aux_readers(client: AsyncMock) -> AsyncMock:
     async def _get_led_state():
         return await PG2400PClient.get_led_state(client)
 
+    async def _get_reboot_schedule():
+        return await PG2400PClient.get_reboot_schedule(client)
+
     async def _poll(*, local_mac: str, slow: bool = False, wanted=None) -> PollResult:
         telemetry = await client.get_telemetry()
         previous = last["telemetry"]
@@ -36,5 +39,6 @@ def bind_real_aux_readers(client: AsyncMock) -> AsyncMock:
 
     client.get_port_status.side_effect = _get_port_status
     client.get_led_state.side_effect = _get_led_state
+    client.get_reboot_schedule.side_effect = _get_reboot_schedule
     client.poll.side_effect = _poll
     return client

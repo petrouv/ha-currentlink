@@ -118,7 +118,7 @@ class TestLedSwitchPlatform:
         entity_reg = er.async_get(hass)
         entries = er.async_entries_for_config_entry(entity_reg, entry.entry_id)
         switch_entries = [e for e in entries if e.domain == SWITCH_DOMAIN]
-        assert len(switch_entries) == 2
+        assert len(switch_entries) == 3
 
         switch_entry = next(e for e in switch_entries if e.translation_key == "led")
         assert switch_entry.unique_id == f"{TEST_MAC}_led"

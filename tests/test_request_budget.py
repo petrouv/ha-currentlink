@@ -59,6 +59,13 @@ DEVICE_VALUES = {
     LED_ENABLE_KEY: "YES",
     "PHYMNG.GENERAL.RUNNING_PHYMODE_ID": "7",
     "INTERFMITIGATION.XDSL.ENABLED": "NO",
+    "TPLINK.REBOOTSCHEDULE.ENABLE": "YES",
+    "TPLINK.REBOOTSCHEDULE.REPEAT": "1",
+    "TPLINK.REBOOTSCHEDULE.HOUR": "4",
+    "TPLINK.REBOOTSCHEDULE.MINUTE": "0",
+    "TPLINK.REBOOTSCHEDULE.WEEKDAY": "0",
+    "TPLINK.REBOOTSCHEDULE.MONTHDAY": "1",
+    "NTP.GENERAL.STATUS": "Synchronized",
 }
 
 
@@ -163,14 +170,14 @@ async def test_first_poll_request_budget(
     hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
 ) -> None:
     """Первый опрос: вход 2 + device_info 1 + peers и телеметрия обоих уровней 8 + описания 4
-    + порты + LED + настройки 3 = 20 запросов. Списки по устройствам (DIDMNG.*) читаются по
-    одному, пока их длина неизвестна."""
+    + порты + LED + расписание + настройки 3 = 21 запрос. Списки по устройствам (DIDMNG.*)
+    читаются по одному, пока их длина неизвестна."""
     coordinator, session = await _setup(hass, sample_telemetry_1_dict)
     await coordinator.async_config_entry_first_refresh()
 
     log = session.take()
     assert coordinator.last_update_success is True
-    assert len(log) == 20, log
+    assert len(log) == 21, log
     assert len(_desc_requests(log)) == len(TELEMETRY_DESC_KEYS)
     assert coordinator.data.device_info.mac_address == TEST_MAC
     assert coordinator.data.led_enabled is True
@@ -238,18 +245,19 @@ async def test_slow_tier_read_once_per_refresh_interval(
     assert max(session.reply_sizes) <= MAX_BATCH_REPLY_BYTES
 
     # Второй опрос ещё читает списки DIDMNG.* по одному (4). Опрос с медленным уровнем в
-    # устоявшейся сети: 4 GET (быстрый и медленный уровни вместе) + device_info + порты + LED = 7;
+    # устоявшейся сети: 4 GET (быстрый и медленный уровни вместе) + device_info + порты + LED
+    # + расписание = 8;
     # первый такой опрос читает ещё два списка по DID по одному, пока они не устоялись (+2).
     assert slow_polls == [polls_per_refresh, 2 * polls_per_refresh, 3 * polls_per_refresh]
     regular = [2] * (polls_per_refresh - 1)
-    assert sizes == [4] + regular[1:] + [9] + regular + [7] + regular + [7]
+    assert sizes == [4] + regular[1:] + [10] + regular + [8] + regular + [8]
 
 
 async def test_adapter_reboot_rereads_slow_tier_descriptions_and_static_data(
     hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
 ) -> None:
     """Перезагрузку видно по быстрым счётчикам. В том же опросе дочитываются медленные
-    ключи, описания, device_info, порты и LED: 2 + 4 + 4 + 3 = 13 запросов (списки по DID
+    ключи, описания, device_info, порты и LED: 2 + 4 + 4 + 4 = 14 запросов (списки по DID
     в медленном уровне ещё не устоялись и читаются по одному)."""
     coordinator, session = await _setup(hass, sample_telemetry_1_dict)
     await coordinator.async_config_entry_first_refresh()
@@ -261,7 +269,7 @@ async def test_adapter_reboot_rereads_slow_tier_descriptions_and_static_data(
     await coordinator.async_refresh()
 
     log = session.take()
-    assert len(log) == 13, log
+    assert len(log) == 14, log
     assert len(_desc_requests(log)) == len(TELEMETRY_DESC_KEYS)
     read = {key for r in log if r.startswith("GET ") for key in r.removeprefix("GET ").split(",")}
     assert set(SLOW_TELEMETRY_KEYS) <= read
@@ -610,7 +618,7 @@ async def test_client_counts_http_requests_and_coordinator_logs_each_poll(
     caplog.set_level("DEBUG", logger="custom_components.currentlink.coordinator")
     await coordinator.async_config_entry_first_refresh()
     first = len(session.take())
-    assert coordinator.client.requests_made == first == 20
+    assert coordinator.client.requests_made == first == 21
     assert f"used {first} HTTP request(s), {first} since" in caplog.text
 
     caplog.clear()
@@ -618,8 +626,8 @@ async def test_client_counts_http_requests_and_coordinator_logs_each_poll(
     session.set_uptime_ms(3_700_000)
     await coordinator.async_refresh()
     assert len(session.take()) == 2
-    assert coordinator.client.requests_made == 20 + 4 + 2
-    assert "used 2 HTTP request(s), 26 since" in caplog.text
+    assert coordinator.client.requests_made == 21 + 4 + 2
+    assert "used 2 HTTP request(s), 27 since" in caplog.text
 
 
 # --- Выбор ключей по включённым сущностям (контексты координатора) ---
@@ -755,6 +763,13 @@ async def test_slow_poll_reads_only_keys_of_enabled_entities(
         await coordinator.async_refresh()
     assert any("lan link speed" in r for r in session.take())
 
+    # Расписание перезагрузки читается, только если включён его выключатель или время.
+    assert not any("TPLINK.REBOOTSCHEDULE" in r for r in log)
+    with _with_contexts(coordinator, "plc_link", "reboot_time"):
+        session.set_uptime_ms(4_700_000)
+        await coordinator.async_refresh()
+    assert any("TPLINK.REBOOTSCHEDULE.ENABLE" in r for r in session.take())
+
 
 async def test_first_poll_without_contexts_reads_everything(
     hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
@@ -823,3 +838,91 @@ async def test_device_info_failure_right_after_reboot_is_retried_with_led_and_po
     assert any("SYSTEM.GENERAL.FW_VERSION" in r for r in log)
     assert any(LED_ENABLE_KEY in r for r in log)
     assert any("lan link speed" in r for r in log)
+
+
+async def test_error_rates_are_taken_over_the_window_not_the_last_interval(
+    hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
+) -> None:
+    """При опросе раз в 30 с доли ретрансляций и ошибок считаются за 5 минут, а не за
+    последний опрос; перезагрузка (интервала нет) начинает окно заново."""
+    from dataclasses import replace
+
+    from custom_components.currentlink.models import (
+        TelemetryInterval,
+        TelemetrySnapshot,
+    )
+
+    coordinator, _ = await _setup(hass, sample_telemetry_1_dict, scan_interval=30)
+
+    def snap(ts: float, tx: int, rtx: int) -> TelemetrySnapshot:
+        return TelemetrySnapshot(
+            timestamp=ts,
+            uptime_seconds=ts,
+            attenuation_db=None,
+            wire_length_m=None,
+            xput_indicator_mbps=0,
+            g9962_counters={
+                "BLOCKS_TX": tx,
+                "BLOCKS_RTX": rtx,
+                "BLOCKS_RX": tx,
+                "BLOCKS_ERROR_RX": rtx,
+            },
+            channel_adaptations={},
+            eth_stats={},
+            master_losses=0,
+        )
+
+    last_interval = TelemetryInterval(
+        duration_seconds=30,
+        tx_bytes=0,
+        rx_bytes=0,
+        throughput_tx_mbps=0,
+        throughput_rx_mbps=0,
+        retransmission_rate_pct=50.0,
+        receive_bler_pct=50.0,
+        blocks_tx=1000,
+        blocks_rx=1000,
+        blocks_rtx=500,
+        blocks_error_rx=500,
+    )
+    # 1000 блоков за опрос, 10 % повторных; в последнем опросе 50 %.
+    prev = None
+    result = None
+    for i in range(12):
+        cur = snap(30.0 * i, 1000 * i, 100 * i if i < 11 else 1500)
+        coordinator._prev_telemetry = prev
+        result = coordinator._with_window_rates(cur, replace(last_interval) if prev else None)
+        prev = cur
+    assert result is not None
+    assert result.rate_window_seconds == 300.0
+    assert result.retransmission_rate_pct == pytest.approx(14.0)  # (1500 - 100) / 10 000
+    assert result.receive_bler_pct == pytest.approx(14.0)
+
+    coordinator._prev_telemetry = prev
+    assert coordinator._with_window_rates(snap(400.0, 5, 0), None) is None
+    assert len(coordinator._rate_window) == 1
+
+
+async def test_requests_since_boot_restarts_after_a_detected_reboot(
+    hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
+) -> None:
+    """Счётчик «запросов с загрузки» растёт с каждым опросом и начинается заново после
+    перезагрузки адаптера (запросы самого опроса с перезагрузкой не теряются)."""
+    coordinator, session = await _setup(hass, sample_telemetry_1_dict)
+    await coordinator.async_config_entry_first_refresh()
+    assert coordinator.data.requests_since_boot == 21
+    session.take()
+    await _second_poll(coordinator, session)
+    assert coordinator.data.requests_since_boot == 25
+
+    session.set_uptime_ms(3_700_000)
+    await coordinator.async_refresh()
+    assert coordinator.data.requests_since_boot == 27
+
+    session.reboot(uptime_ms=5_000)
+    await coordinator.async_refresh()
+    # Опрос с перезагрузкой стоит 14 запросов и целиком относится к новой загрузке.
+    assert coordinator.data.requests_since_boot == 14
+    session.set_uptime_ms(305_000)
+    await coordinator.async_refresh()
+    assert coordinator.data.requests_since_boot == 16

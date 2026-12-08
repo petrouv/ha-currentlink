@@ -47,6 +47,9 @@ DEFAULT_PORT: Final = 80  # Default HTTP port of web interface
 # and the LED state are re-read about once an hour and right after an adapter
 # reboot; every other poll reads only the fast tier.
 STATIC_DATA_REFRESH_INTERVAL: Final = 3600  # seconds
+# Retransmission and block-error rates are shares of block counters; over one short poll
+# interval they are noisy and biased low, so they are computed over at least this window.
+ERROR_RATE_WINDOW_SECONDS: Final = 300  # seconds
 
 # Supported entity platforms
 PLATFORMS: Final[list[Platform]] = [
@@ -55,6 +58,7 @@ PLATFORMS: Final[list[Platform]] = [
     Platform.SWITCH,
     Platform.BUTTON,
     Platform.SELECT,
+    Platform.TIME,
 ]
 
 # Home Assistant device registry and attribute keys
@@ -112,3 +116,6 @@ __all__ = [
     "RATE_SCALE",
     "ZERO_MAC",
 ]
+
+# Firmware 1.1.0 Build 20250710 reboots the adapter after roughly this many HTTP requests.
+ADAPTER_REQUEST_LIMIT: Final = 9600

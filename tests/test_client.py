@@ -19,6 +19,7 @@ from custom_components.currentlink.client import (
     MAX_BATCH_REPLY_BYTES,
     PORT_STATUS_FETCH,
     REBOOT_KEY,
+    REBOOT_SCHEDULE_FETCH,
     REPLY_HEADER_BYTES,
     TELEMETRY_DESC_KEYS,
     TELEMETRY_KEYS,
@@ -1093,9 +1094,11 @@ class TestEntityFetchKeys:
         keys = {d.key for d in STATIC_SENSOR_DESCRIPTIONS}
         keys |= {d.key for d in PEER_SENSOR_DESCRIPTIONS}
         keys |= {d.key for d in BINARY_SENSOR_DESCRIPTIONS}
+        keys |= {"reboot_schedule", "reboot_time"}  # switch и time
         needs_nothing = {
             "active_peers",
             "master_losses",  # MASTERSELECTION читается всегда
+            "requests_since_boot",  # счётчик самого клиента
             "phy_mode",
             "compatibility_mode",
             "qos_mode",
@@ -1109,6 +1112,6 @@ class TestEntityFetchKeys:
         assert keys - set(ENTITY_FETCH_KEYS) == needs_nothing
 
     def test_every_mapped_key_is_a_known_adapter_key(self) -> None:
-        known = set(TELEMETRY_VALUE_KEYS) | {PORT_STATUS_FETCH}
+        known = set(TELEMETRY_VALUE_KEYS) | {PORT_STATUS_FETCH, REBOOT_SCHEDULE_FETCH}
         for entity_key, fetch in ENTITY_FETCH_KEYS.items():
             assert fetch <= known, entity_key

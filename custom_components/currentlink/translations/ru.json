@@ -109,6 +109,9 @@
       "master_losses": {
         "name": "Потери роли Domain Master"
       },
+      "requests_since_boot": {
+        "name": "Запросов с загрузки адаптера"
+      },
       "ethernet_errors": {
         "name": "Ошибки интерфейсов Ethernet"
       },
@@ -149,6 +152,9 @@
       }
     },
     "switch": {
+      "reboot_schedule": {
+        "name": "Перезагрузка по расписанию"
+      },
       "led": {
         "name": "Светодиодные индикаторы"
       },
@@ -165,6 +171,11 @@
       },
       "qos_mode": {
         "name": "Режим QoS"
+      }
+    },
+    "time": {
+      "reboot_time": {
+        "name": "Время перезагрузки по расписанию"
       }
     },
     "button": {

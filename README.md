@@ -27,6 +27,7 @@ This integration interfaces directly with the adapter's local web administration
 - **Comprehensive Controls**:
   - Front-panel LED indicator toggle (`switch.led`)
   - Automatic VDSL interference mitigation switch (`switch.automatic_compatibility`)
+  - The adapter's own scheduled reboot: on/off (`switch.reboot_schedule`) and time of day (`time.reboot_time`)
   - Radio PHY mode selector (`select.phy_mode`: MIMO vs. SISO)
   - VDSL coexistence profile selector (`select.vdsl_compatibility_mode`: Full Power, VDSL 17a, VDSL 35b)
   - Quality of Service (QoS) priority selector (`select.qos_mode`: Fair, Gaming, Streaming, Voice)
@@ -115,11 +116,11 @@ Every poll is a set of HTTP requests to the adapter's small web daemon, and the 
 The integration polls in two tiers to keep the cost low:
 
 - **Fast tier (every poll):** 2 GET requests — the live link counters and the peer table.
-- **Slow tier (once an hour, and right after the integration detects an adapter reboot):** static values such as firmware, MAC addresses, port status and column descriptions — about 5 extra requests.
+- **Slow tier (once an hour, and right after the integration detects an adapter reboot):** static values such as firmware, MAC addresses, port status, LED state, the reboot schedule and column descriptions — about 6 extra requests.
 
-The first poll after start-up reads everything (about 20 requests). Only data needed by **enabled** entities is requested, so disabling entities you do not use can remove whole requests from every poll.
+The first poll after start-up reads everything (about 21 requests). Only data needed by **enabled** entities is requested, so disabling entities you do not use can remove whole requests from every poll.
 
-Approximate time until the request limit is reached (2 requests per poll + ~5 per hour):
+Approximate time until the request limit is reached (2 requests per poll + ~6 per hour):
 
 | Polling interval | Requests per day | Lifetime without scheduled reboot | With a daily reboot |
 |---|---|---|---|
@@ -128,7 +129,11 @@ Approximate time until the request limit is reached (2 requests per poll + ~5 pe
 | 120 s | ~1 600 | ~6 days | fine |
 | 300 s (default) | ~700 | ~14 days | fine |
 
-**Recommendation:** enable the adapter's own scheduled reboot in its web interface: **System** → **Reboot** → **Reboot Schedule**, every day, at night (for example 04:00). It requires working NTP time (**System** → **Time Settings**). This resets the request counter before it reaches the limit. An open adapter web page also spends requests (about 1 GET every 10 seconds on the status tab), so close it when you are done.
+**Recommendation:** enable the adapter's own scheduled reboot, every day, at night (for example 04:00). Use the *Scheduled reboot* switch and the *Scheduled reboot time* entity of this integration, or the adapter's web interface (System → Reboot → Reboot Schedule). It requires working NTP time (System → Time Settings); the `ntp_synchronized` attribute of the switch shows whether the clock is synchronized. Writing the schedule from Home Assistant has been verified against a real adapter (firmware 1.1.0 Build 20250710): the change was accepted and read back unchanged. This resets the request counter before it reaches the limit. An open adapter web page also spends requests (about 1 GET every 10 seconds on the status tab), so close it when you are done.
+
+The *Requests since adapter boot* sensor counts the requests this integration has sent since the adapter's last detected reboot; its attributes show the ~9 600 limit and the share used. It is a lower bound: the adapter's own web interface and the time before Home Assistant started are not counted.
+
+The retransmission rate and Receive BLER are shares of block counters over a window of at least 5 minutes (see their `window_seconds` attribute), because shares over a single 30-second interval are noisy and biased low.
 
 ### Note on "Estimated throughput"
 
@@ -230,8 +235,8 @@ cards:
 | `attenuation` | Line attenuation | `signal_strength` | `dB` | Diagnostic |
 | `wire_length` | Estimated wire length | `distance` | `m` | Diagnostic |
 | `throughput` | Estimated throughput | `data_rate` | `Mbit/s` | Primary |
-| `retransmission_rate` | Retransmission rate | — | `%` | Diagnostic |
-| `receive_bler` | Receive BLER | — | `%` | Diagnostic |
+| `retransmission_rate` | Retransmission rate (over a 5-minute window) | — | `%` | Diagnostic |
+| `receive_bler` | Receive BLER (over a 5-minute window) | — | `%` | Diagnostic |
 | `throughput_tx` | Transmit throughput | `data_rate` | `Mbit/s` | Diagnostic |
 | `throughput_rx` | Receive throughput | `data_rate` | `Mbit/s` | Diagnostic |
 | `bytes_tx` | Transmit bytes | `data_size` | `B` | Diagnostic |
@@ -244,6 +249,7 @@ cards:
 | `blocks_error_rx` | G.9962 RX error blocks | — | `blocks` | Diagnostic |
 | `channel_adaptations` | Channel adaptations | — | `events` | Diagnostic |
 | `master_losses` | Domain master losses | — | `losses` | Diagnostic |
+| `requests_since_boot` | Requests since adapter boot | — | `requests` | Diagnostic |
 | `ethernet_errors` | Ethernet interface errors | — | `errors` | Diagnostic |
 | `qos_discarded_pkts` | QoS discarded packets | — | `pkts` | Diagnostic |
 | `llc_errors` | LLC errors | — | `errors` | Diagnostic |
@@ -268,6 +274,8 @@ cards:
 | :--- | :--- | :--- | :--- |
 | `led` | `switch` | LED indicators | Turn front panel status LEDs on or off |
 | `automatic_compatibility` | `switch` | Automatic compatibility | Toggle automatic VDSL coexistence mitigation |
+| `reboot_schedule` | `switch` | Scheduled reboot | Turn the adapter's own scheduled reboot on or off; attributes show the repeat mode, time and NTP status |
+| `reboot_time` | `time` | Scheduled reboot time | Time of day of the scheduled reboot (adapter local time) |
 | `phy_mode` | `select` | PHY mode | Switch between `MIMO` and `SISO` operation |
 | `vdsl_compatibility_mode` | `select` | VDSL compatibility mode | Choose VDSL notch profile (`Full Power`, `VDSL 17a`, `VDSL 35b`) |
 | `qos_mode` | `select` | QoS mode | Select QoS priority profile (`Fair`, `Gaming`, `Streaming`, `Voice`) |

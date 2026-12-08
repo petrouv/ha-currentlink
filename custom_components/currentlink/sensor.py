@@ -26,6 +26,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
 
+from .const import ADAPTER_REQUEST_LIMIT
 from .coordinator import PG2400PConfigEntry, PG2400PDataUpdateCoordinator
 from .entity import PG2400PEntity, PG2400PPeerEntity
 from .models import PeerLink, PG2400PData
@@ -153,6 +154,11 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[PG2400PSensorEntityDescription, ...] = (
         value_fn=lambda data: (
             data.telemetry_interval.retransmission_rate_pct if data.telemetry_interval else None
         ),
+        extra_state_attributes_fn=lambda data: (
+            {"window_seconds": data.telemetry_interval.rate_window_seconds}
+            if data.telemetry_interval
+            else {}
+        ),
     ),
     PG2400PSensorEntityDescription(
         key="receive_bler",
@@ -163,6 +169,11 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[PG2400PSensorEntityDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda data: (
             data.telemetry_interval.receive_bler_pct if data.telemetry_interval else None
+        ),
+        extra_state_attributes_fn=lambda data: (
+            {"window_seconds": data.telemetry_interval.rate_window_seconds}
+            if data.telemetry_interval
+            else {}
         ),
     ),
     PG2400PSensorEntityDescription(
@@ -294,6 +305,24 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[PG2400PSensorEntityDescription, ...] = (
         state_class=SensorStateClass.TOTAL_INCREASING,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda data: data.telemetry.master_losses if data.telemetry else 0,
+    ),
+    PG2400PSensorEntityDescription(
+        key="requests_since_boot",
+        translation_key="requests_since_boot",
+        native_unit_of_measurement="requests",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.requests_since_boot,
+        extra_state_attributes_fn=lambda data: (
+            {
+                "limit": ADAPTER_REQUEST_LIMIT,
+                "share_of_limit_pct": round(
+                    data.requests_since_boot / ADAPTER_REQUEST_LIMIT * 100, 1
+                ),
+            }
+            if data.requests_since_boot is not None
+            else {}
+        ),
     ),
     PG2400PSensorEntityDescription(
         key="ethernet_errors",

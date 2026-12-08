@@ -141,7 +141,7 @@ class TestSensorPlatform:
         sensor_entries = [e for e in entries if e.domain == SENSOR_DOMAIN]
 
         # Должно быть ровно 29 сенсоров (27 статических + 2 для пира)
-        assert len(sensor_entries) == 29
+        assert len(sensor_entries) == 30
 
         translation_keys = {e.translation_key for e in sensor_entries if e.translation_key}
         expected_keys = {
@@ -165,6 +165,7 @@ class TestSensorPlatform:
             "blocks_error_rx",
             "channel_adaptations",
             "master_losses",
+            "requests_since_boot",
             "ethernet_errors",
             "qos_discarded_pkts",
             "llc_errors",

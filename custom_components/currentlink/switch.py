@@ -37,6 +37,14 @@ AUTO_COMPAT_SWITCH_DESCRIPTION = SwitchEntityDescription(
     icon="mdi:auto-fix",
 )
 
+REBOOT_SCHEDULE_SWITCH_DESCRIPTION = SwitchEntityDescription(
+    key="reboot_schedule",
+    translation_key="reboot_schedule",
+    device_class=SwitchDeviceClass.SWITCH,
+    entity_category=EntityCategory.CONFIG,
+    icon="mdi:calendar-refresh",
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -49,6 +57,7 @@ async def async_setup_entry(
         [
             PG2400PLedSwitch(coordinator, LED_SWITCH_DESCRIPTION),
             PG2400PAutoCompatSwitch(coordinator, AUTO_COMPAT_SWITCH_DESCRIPTION),
+            PG2400PRebootScheduleSwitch(coordinator, REBOOT_SCHEDULE_SWITCH_DESCRIPTION),
         ]
     )
 
@@ -223,3 +232,65 @@ __all__ = [
     "PG2400PQosSwitch",
     "async_setup_entry",
 ]
+
+
+class PG2400PRebootScheduleSwitch(PG2400POptimisticSwitch):
+    """Switch for the adapter's own scheduled reboot (resets its HTTP request counter)."""
+
+    def __init__(
+        self,
+        coordinator: PG2400PDataUpdateCoordinator,
+        description: SwitchEntityDescription = REBOOT_SCHEDULE_SWITCH_DESCRIPTION,
+    ) -> None:
+        """Initialize reboot schedule switch."""
+        super().__init__(coordinator, description)
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether the scheduled reboot is enabled."""
+        if self._optimistic_state is not None:
+            return self._optimistic_state
+        schedule = self.coordinator.data.reboot_schedule if self.coordinator.data else None
+        return schedule.enabled if schedule else None
+
+    @property
+    def available(self) -> bool:
+        """Return True if adapter is online and the schedule could be read."""
+        return (
+            super().available
+            and self.coordinator.data is not None
+            and self.coordinator.data.reboot_schedule is not None
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the rest of the schedule and the NTP status it depends on."""
+        schedule = self.coordinator.data.reboot_schedule if self.coordinator.data else None
+        if schedule is None:
+            return {}
+        return {
+            "repeat": {1: "daily", 2: "weekly", 3: "monthly"}.get(schedule.repeat, schedule.repeat),
+            "time": f"{schedule.hour:02d}:{schedule.minute:02d}",
+            "ntp_status": schedule.ntp_status,
+            # The firmware skips the schedule unless the clock is synchronized.
+            "ntp_synchronized": schedule.ntp_status == "Synchronized",
+        }
+
+    async def _async_execute_switch(self, enabled: bool) -> bool:
+        """Write the schedule with the enable flag changed."""
+        schedule = self.coordinator.data.reboot_schedule if self.coordinator.data else None
+        if schedule is None:
+            raise HomeAssistantError("Reboot schedule is not known yet")
+        try:
+            return await self.coordinator.client.set_reboot_schedule(schedule, enabled=enabled)
+        finally:
+            # The adapter may have applied the change even if the reply was lost.
+            self.coordinator.invalidate_reboot_schedule()
+
+    async def _async_on_success(self, enabled: bool) -> None:
+        """Update coordinator cache and request refresh."""
+        if self.coordinator.data is not None and self.coordinator.data.reboot_schedule:
+            schedule = dataclasses.replace(self.coordinator.data.reboot_schedule, enabled=enabled)
+            updated = dataclasses.replace(self.coordinator.data, reboot_schedule=schedule)
+            self.coordinator.async_set_updated_data(updated)
+        await self.coordinator.async_request_refresh()

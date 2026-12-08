@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import deque
+from dataclasses import replace
 from datetime import timedelta
 
 import aiohttp
@@ -12,11 +14,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import PORT_STATUS_FETCH, PG2400PClient, wanted_fetch_keys
+from .client import (
+    PORT_STATUS_FETCH,
+    REBOOT_SCHEDULE_FETCH,
+    PG2400PClient,
+    wanted_fetch_keys,
+)
 from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    ERROR_RATE_WINDOW_SECONDS,
     MIN_SCAN_INTERVAL,
     STATIC_DATA_REFRESH_INTERVAL,
 )
@@ -26,9 +34,12 @@ from .models import (
     PG2400PData,
     PortStatus,
     PowerlineSettings,
+    RebootSchedule,
     TelemetryInterval,
     TelemetrySnapshot,
     compute_telemetry_interval,
+    trim_rate_window,
+    window_error_rates,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,6 +68,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self.entry = entry
         self.client = client
         self._prev_telemetry: TelemetrySnapshot | None = None
+        self._rate_window: deque[TelemetrySnapshot] = deque()
         self._powerline_settings: PowerlineSettings | None = None
         # Each poll is an HTTP burst against the adapter's web server, and
         # firmware 1.1.0 reboots after a fixed number of them, so data that
@@ -64,10 +76,13 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self._device_info: DeviceInfo | None = None
         self._led_enabled: bool | None = None
         self._led_stale = True
+        self._reboot_schedule: RebootSchedule | None = None
+        self._schedule_stale = True
         # Port speeds change rarely too: read with the slow tier.
         self._port_status: PortStatus | None = None
         self._port_stale = True
         self._polls_since_static_refresh = 0
+        self._boot_request_baseline = 0
 
         # Records saved before the minimum was raised may hold a shorter interval.
         scan_interval_sec: int = max(
@@ -113,6 +128,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             telemetry = result.telemetry
             peers = result.peers
             if result.rebooted:
+                self._boot_request_baseline = requests_before or 0
                 # The client has already taken the post-reboot snapshot as its baseline, so
                 # a failure below must not lose the reboot: the next poll re-reads the slow
                 # tier and static data (which also marks the LED and ports stale).
@@ -140,6 +156,17 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 if self._led_enabled is None:
                     self._led_stale = True  # unreadable: retry on the next poll
             led_enabled = self._led_enabled
+
+            if self._schedule_stale and (wanted is None or REBOOT_SCHEDULE_FETCH in wanted):
+                self._schedule_stale = False
+                try:
+                    self._reboot_schedule = await self._async_fetch_reboot_schedule()
+                except BaseException:
+                    self._schedule_stale = True
+                    raise
+                if self._reboot_schedule is None:
+                    self._schedule_stale = True  # unreadable: retry on the next poll
+            reboot_schedule = self._reboot_schedule
 
             if self._powerline_settings is None:
                 try:
@@ -188,6 +215,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 )
                 telemetry_interval = None
 
+        telemetry_interval = self._with_window_rates(telemetry, telemetry_interval)
         self._prev_telemetry = telemetry
         self._polls_since_static_refresh += 1
         self._log_request_budget(requests_before)
@@ -200,12 +228,47 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             telemetry_interval=telemetry_interval,
             led_enabled=led_enabled,
             settings=self._powerline_settings,
+            requests_since_boot=self._requests_since_boot(),
+            reboot_schedule=reboot_schedule,
+        )
+
+    def _with_window_rates(
+        self, telemetry: TelemetrySnapshot, interval: TelemetryInterval | None
+    ) -> TelemetryInterval | None:
+        """Replace the per-poll error shares with shares over a window of several minutes."""
+        if interval is None:
+            # Reboot, counter reset or no counters: the old window is worthless.
+            self._rate_window.clear()
+            if telemetry.g9962_counters:
+                self._rate_window.append(telemetry)
+            return None
+        if not self._rate_window and self._prev_telemetry is not None:
+            self._rate_window.append(self._prev_telemetry)
+        trim_rate_window(self._rate_window, telemetry, ERROR_RATE_WINDOW_SECONDS)
+        rates = window_error_rates(self._rate_window)
+        if rates is None:
+            return interval
+        retransmission, bler, span = rates
+        return replace(
+            interval,
+            retransmission_rate_pct=retransmission,
+            receive_bler_pct=bler,
+            rate_window_seconds=span,
         )
 
     def _request_count(self) -> int | None:
         """Return the client's HTTP request counter, if it keeps one."""
         count = getattr(self.client, "requests_made", None)
         return count if isinstance(count, int) else None
+
+    def _requests_since_boot(self) -> int | None:
+        """Requests sent since the adapter booted, as far as this integration knows.
+
+        A lower bound: requests before the integration started and the adapter's own
+        web interface are not counted, and a restart of Home Assistant starts it at zero.
+        """
+        total = self._request_count()
+        return None if total is None else max(0, total - self._boot_request_baseline)
 
     def _log_request_budget(self, before: int | None) -> None:
         """Log how many HTTP requests this poll cost: the adapter's lifetime depends on it."""
@@ -233,6 +296,8 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                         telemetry_interval=self.data.telemetry_interval,
                         led_enabled=self.data.led_enabled,
                         settings=self._powerline_settings,
+                        requests_since_boot=self.data.requests_since_boot,
+                        reboot_schedule=self.data.reboot_schedule,
                     )
                 )
         except Exception as exc:  # noqa: BLE001
@@ -251,6 +316,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self._device_info = device_info
         self._led_stale = True
         self._port_stale = True
+        self._schedule_stale = True
         self._polls_since_static_refresh = 0
 
     def _static_refresh_due(self) -> bool:
@@ -259,6 +325,24 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             self._device_info is None
             or self._polls_since_static_refresh >= self._static_refresh_polls
         )
+
+    def invalidate_reboot_schedule(self) -> None:
+        """Re-read the reboot schedule on the next poll (e.g. after it was changed)."""
+        self._schedule_stale = True
+
+    async def _async_fetch_reboot_schedule(self) -> RebootSchedule | None:
+        """Fetch the scheduled-reboot settings; None if they cannot be read."""
+        try:
+            return await self.client.get_reboot_schedule()
+        except AuthenticationError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug(
+                "Failed to read reboot schedule for %s: %s",
+                self.client.host,
+                exc,
+            )
+            return None
 
     def invalidate_led_state(self) -> None:
         """Re-read the LED state on the next poll (e.g. after it was switched)."""
