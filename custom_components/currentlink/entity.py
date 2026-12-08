@@ -28,7 +28,9 @@ class PG2400PEntity(CoordinatorEntity[PG2400PDataUpdateCoordinator]):
             coordinator: Data update coordinator instance.
             description: Entity description (optional).
         """
-        super().__init__(coordinator)
+        # The description key is the context the coordinator reads to learn which
+        # adapter keys the enabled entities need (see wanted_fetch_keys).
+        super().__init__(coordinator, context=description.key if description else None)
         if description is not None:
             self.entity_description = description
             dev = coordinator.data.device_info
@@ -83,7 +85,7 @@ class PG2400PPeerEntity(PG2400PEntity):
             description: Entity description.
             as_child_device: Whether to register as child device via via_device.
         """
-        super().__init__(coordinator)
+        super().__init__(coordinator, description)
         self.peer_mac = peer_mac.lower()
         self.entity_description = description
         self._as_child_device = as_child_device

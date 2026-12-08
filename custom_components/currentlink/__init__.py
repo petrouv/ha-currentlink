@@ -41,10 +41,10 @@ from .models import (
 )
 from .protocol import (
     ERROR_INVALID_PASSWORD,
+    ERROR_OUT_OF_MEMORY,
     ERROR_SESSION_WARMUP,
     ERROR_SUCCESS,
     ERROR_TOKEN_INVALID,
-    ERROR_UNSUPPORTED,
     compute_password_hash,
     parse_response,
 )
@@ -58,10 +58,10 @@ __all__ = [
     "DOMAIN",
     "PLATFORMS",
     "ERROR_INVALID_PASSWORD",
+    "ERROR_OUT_OF_MEMORY",
     "ERROR_SESSION_WARMUP",
     "ERROR_SUCCESS",
     "ERROR_TOKEN_INVALID",
-    "ERROR_UNSUPPORTED",
     "AuthenticationError",
     "ConnectionTimeoutError",
     "DeviceInfo",

@@ -39,12 +39,12 @@
           "scan_interval": "Polling interval (seconds)"
         },
         "data_description": {
-          "scan_interval": "How often to poll link metrics and G.hn telemetry (recommended: 15 to 60 seconds)."
+          "scan_interval": "How often to poll link metrics and G.hn telemetry (recommended: 300 seconds; the adapter restarts after about 9,600 requests, so shorter intervals need a daily reboot schedule, see the README)."
         }
       }
     },
     "error": {
-      "invalid_scan_interval": "Enter a polling interval between 15 and 300 seconds."
+      "invalid_scan_interval": "Enter a polling interval between 30 and 3600 seconds."
     }
   },
   "entity": {
@@ -65,7 +65,7 @@
         "name": "Estimated wire length"
       },
       "throughput": {
-        "name": "Throughput"
+        "name": "Estimated throughput"
       },
       "retransmission_rate": {
         "name": "Retransmission rate"

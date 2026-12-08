@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from mock_client_helpers import bind_real_aux_readers
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.currentlink import (
@@ -74,7 +75,7 @@ def _build_mock_client(
     led_enabled: bool = True,
 ) -> AsyncMock:
     """Создает мок клиента PG2400PClient со стандартными ответами."""
-    client = AsyncMock(spec=PG2400PClient)
+    client = bind_real_aux_readers(AsyncMock(spec=PG2400PClient))
     client.host = TEST_HOST
     client.get_device_info.return_value = device_info
     client.get_peers.return_value = [MOCK_PEER] if peers is None else peers
@@ -272,7 +273,7 @@ class TestCoordinatorErrorHandling:
         await coordinator.async_config_entry_first_refresh()
         assert coordinator.last_update_success is True
 
-        client.get_device_info.side_effect = PG2400PConnectionError("Network down")
+        client.get_peers.side_effect = PG2400PConnectionError("Network down")
         await coordinator.async_refresh()
         assert coordinator.last_update_success is False
 

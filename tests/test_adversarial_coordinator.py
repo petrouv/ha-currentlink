@@ -24,6 +24,7 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, UpdateFailed
+from mock_client_helpers import bind_real_aux_readers
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.currentlink import (
@@ -87,7 +88,7 @@ def _build_mock_client(
     led_enabled: bool = True,
 ) -> AsyncMock:
     """Создает мок клиента PG2400PClient со стандартными ответами."""
-    client = AsyncMock(spec=PG2400PClient)
+    client = bind_real_aux_readers(AsyncMock(spec=PG2400PClient))
     client.host = TEST_HOST
     client.password = TEST_PASSWORD
     client.get_device_info.return_value = device_info
@@ -214,7 +215,7 @@ class TestPollingFlakinessAndDropouts:
         hass: HomeAssistant,
         sample_snapshot_1: TelemetrySnapshot,
     ) -> None:
-        """Проверяет сбои в каждом из подзапросов (get_device_info, get_peers, get_telemetry)."""
+        """Проверяет сбои в каждом из подзапросов каждого опроса (get_peers, get_telemetry)."""
         client = _build_mock_client(telemetry=sample_snapshot_1)
         entry = MockConfigEntry(
             domain=DOMAIN,
@@ -239,14 +240,13 @@ class TestPollingFlakinessAndDropouts:
         await coordinator.async_refresh()
         assert coordinator.last_update_success is True
 
-        # 2. Сбой get_device_info
-        client.get_device_info.side_effect = aiohttp.ServerDisconnectedError("Reset by peer")
+        # 2. Сбой get_telemetry
+        client.get_telemetry.side_effect = aiohttp.ServerDisconnectedError("Reset by peer")
         await coordinator.async_refresh()
         assert coordinator.last_update_success is False
 
-        # Восстановление get_device_info
-        client.get_device_info.side_effect = None
-        client.get_device_info.return_value = MOCK_DEVICE_INFO
+        # Восстановление get_telemetry
+        client.get_telemetry.side_effect = None
         await coordinator.async_refresh()
         assert coordinator.last_update_success is True
 
@@ -294,13 +294,13 @@ class TestPollingFlakinessAndDropouts:
         assert coordinator.last_update_success is True
 
         # 10 аварийных опросов подряд
-        client.get_device_info.side_effect = PG2400PConnectionError("Cable unplugged")
+        client.get_peers.side_effect = PG2400PConnectionError("Cable unplugged")
         for _ in range(10):
             await coordinator.async_refresh()
             assert coordinator.last_update_success is False
 
         # Восстановление после длительного простоя
-        client.get_device_info.side_effect = None
+        client.get_peers.side_effect = None
         client.get_telemetry.return_value = sample_snapshot_2
         await coordinator.async_refresh()
 
@@ -587,9 +587,7 @@ class TestAuthenticationExpiration:
         assert coordinator.last_update_success is True
 
         # При следующем опросе пароль на адаптере изменён
-        client.get_device_info.side_effect = AuthenticationError(
-            "Session expired / credentials revoked"
-        )
+        client.get_peers.side_effect = AuthenticationError("Session expired / credentials revoked")
 
         # В Home Assistant coordinator.async_refresh() при ConfigEntryAuthFailed
         # автоматически вызывает entry.async_start_reauth_if_available(self.hass)
@@ -892,18 +890,18 @@ class TestPollingIntervalDynamicUpdate:
                 CONF_PASSWORD: TEST_PASSWORD,
                 CONF_SCAN_INTERVAL: 60,
             },
-            options={CONF_SCAN_INTERVAL: 15},
+            options={CONF_SCAN_INTERVAL: 45},
         )
         entry.add_to_hass(hass)
 
         coordinator = PG2400PDataUpdateCoordinator(hass, entry, client)
-        assert coordinator.update_interval == timedelta(seconds=15)
+        assert coordinator.update_interval == timedelta(seconds=45)
 
     async def test_boundary_scan_intervals(
         self,
         hass: HomeAssistant,
     ) -> None:
-        """Проверяет граничные значения интервалов (15 с и 300 с)."""
+        """Проверяет граничные значения интервалов (30 с и 3600 с)."""
         client = _build_mock_client()
         entry_min = MockConfigEntry(
             domain=DOMAIN,
@@ -920,8 +918,8 @@ class TestPollingIntervalDynamicUpdate:
         coord_min = PG2400PDataUpdateCoordinator(hass, entry_min, client)
         coord_max = PG2400PDataUpdateCoordinator(hass, entry_max, client)
 
-        assert coord_min.update_interval == timedelta(seconds=15)
-        assert coord_max.update_interval == timedelta(seconds=300)
+        assert coord_min.update_interval == timedelta(seconds=30)
+        assert coord_max.update_interval == timedelta(seconds=3600)
 
     async def test_dynamic_options_listener_calls_reload_and_updates_interval(
         self,

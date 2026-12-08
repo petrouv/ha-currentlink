@@ -31,7 +31,7 @@ This integration interfaces directly with the adapter's local web administration
   - VDSL coexistence profile selector (`select.vdsl_compatibility_mode`: Full Power, VDSL 17a, VDSL 35b)
   - Quality of Service (QoS) priority selector (`select.qos_mode`: Fair, Gaming, Streaming, Voice)
   - Device restart command (`button.reboot`)
-- **Seamless Setup & Options**: Full Home Assistant UI Config Flow with re-authentication and adjustable scan interval (15 to 300 seconds).
+- **Seamless Setup & Options**: Full Home Assistant UI Config Flow with re-authentication and adjustable scan interval (30 to 3600 seconds, default 300).
 - **Diagnostics Support**: Native Home Assistant diagnostics export (`async_get_config_entry_diagnostics`) with automatic redaction of sensitive credentials, tokens, IP, and MAC addresses.
 
 ---
@@ -106,7 +106,33 @@ This integration interfaces directly with the adapter's local web administration
 To adjust the polling frequency:
 1. Navigate to **Settings** -> **Devices & Services**.
 2. Click **Configure** on the **TP-Link Powerline – PG (G.hn)** card.
-3. Adjust the **Polling interval (seconds)** (default is 30 seconds; minimum is 15 seconds, maximum is 300 seconds).
+3. Adjust the **Polling interval (seconds)** (default is 300 seconds; minimum is 30 seconds, maximum is 3600 seconds).
+
+### Polling cost and adapter lifetime
+
+Every poll is a set of HTTP requests to the adapter's small web daemon, and the budget is not unlimited: firmware `1.1.0 Build 20250710` reboots the adapter after roughly **9 600 HTTP requests**. The request counter only resets on a reboot, so a short polling interval makes the adapter restart on its own (a few minutes of lost data each time).
+
+The integration polls in two tiers to keep the cost low:
+
+- **Fast tier (every poll):** 2 GET requests — the live link counters and the peer table.
+- **Slow tier (once an hour, and right after the integration detects an adapter reboot):** static values such as firmware, MAC addresses, port status and column descriptions — about 5 extra requests.
+
+The first poll after start-up reads everything (about 20 requests). Only data needed by **enabled** entities is requested, so disabling entities you do not use can remove whole requests from every poll.
+
+Approximate time until the request limit is reached (2 requests per poll + ~5 per hour):
+
+| Polling interval | Requests per day | Lifetime without scheduled reboot | With a daily reboot |
+|---|---|---|---|
+| 30 s | ~5 900 | ~1.6 days | fine (~60% of the limit) |
+| 60 s | ~3 000 | ~3.2 days | fine |
+| 120 s | ~1 600 | ~6 days | fine |
+| 300 s (default) | ~700 | ~14 days | fine |
+
+**Recommendation:** enable the adapter's own scheduled reboot in its web interface: **System** → **Reboot** → **Reboot Schedule**, every day, at night (for example 04:00). It requires working NTP time (**System** → **Time Settings**). This resets the request counter before it reaches the limit. An open adapter web page also spends requests (about 1 GET every 10 seconds on the status tab), so close it when you are done.
+
+### Note on "Estimated throughput"
+
+The *Estimated throughput* sensor is the adapter's estimate of the line capacity. It is neither the PHY rate of the link nor the actual traffic; for real traffic use the transmit/receive throughput sensors.
 
 ---
 
@@ -136,8 +162,8 @@ cards:
         entity: binary_sensor.plc_main_powerline_link
         name: G.hn Link
       - type: tile
-        entity: sensor.plc_main_throughput
-        name: Throughput
+        entity: sensor.plc_main_estimated_throughput
+        name: Est. throughput
 
   - type: horizontal-stack
     cards:
@@ -182,8 +208,8 @@ cards:
     title: Powerline Throughput (Last 24h)
     hours_to_show: 24
     entities:
-      - entity: sensor.plc_main_throughput
-        name: Throughput (Mbps)
+      - entity: sensor.plc_main_estimated_throughput
+        name: Estimated throughput (Mbps)
       - entity: sensor.plc_main_receive_throughput
         name: RX Throughput (Mbps)
       - entity: sensor.plc_main_transmit_throughput
@@ -203,7 +229,7 @@ cards:
 | `uptime` | Uptime | `timestamp` | — | Diagnostic |
 | `attenuation` | Line attenuation | `signal_strength` | `dB` | Diagnostic |
 | `wire_length` | Estimated wire length | `distance` | `m` | Diagnostic |
-| `throughput` | Throughput | `data_rate` | `Mbit/s` | Primary |
+| `throughput` | Estimated throughput | `data_rate` | `Mbit/s` | Primary |
 | `retransmission_rate` | Retransmission rate | — | `%` | Diagnostic |
 | `receive_bler` | Receive BLER | — | `%` | Diagnostic |
 | `throughput_tx` | Transmit throughput | `data_rate` | `Mbit/s` | Diagnostic |

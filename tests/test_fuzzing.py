@@ -331,7 +331,8 @@ class TestDecodeTelemetrySnapshotFuzzing:
         """Передача пустого словаря {} не вызывает KeyError и выставляет безопасные defaults."""
         snap = decode_telemetry_snapshot({}, timestamp=12345.0)
         assert snap.timestamp == 12345.0
-        assert snap.uptime_seconds == 12345.0
+        # Без QOS.STATS.INFO uptime неизвестен, а не равен текущему времени.
+        assert snap.uptime_seconds is None
         assert snap.attenuation_db is None
         assert snap.wire_length_m is None
         assert snap.xput_indicator_mbps == 0
@@ -415,15 +416,16 @@ class TestDecodeTelemetrySnapshotFuzzing:
         assert snap2.g9962_counters == {"Bytes_TX": 1000}
 
     def test_compute_interval_with_fuzzed_snapshots(self) -> None:
-        """Расчёт дельт между пустыми снимками возвращает TelemetryInterval или None."""
+        """Без счётчиков G.9962 (ключ не читается, пока нет включённых сущностей на нём)
+        интервальных метрик нет: None, а не нулевой интервал и не падение."""
         snap_empty1 = decode_telemetry_snapshot({}, timestamp=100.0)
         snap_empty2 = decode_telemetry_snapshot({}, timestamp=130.0)
-        interval = compute_telemetry_interval(snap_empty1, snap_empty2)
-        assert interval is not None
-        assert interval.duration_seconds == 30.0
-        assert interval.throughput_tx_mbps == 0.0
-        assert interval.retransmission_rate_pct == 0.0
-        assert interval.receive_bler_pct == 0.0
+        assert compute_telemetry_interval(snap_empty1, snap_empty2) is None
+
+        counters = {"QOS.STATS.G9962_DESC": "Bytes_TX,BLOCKS_TX", "QOS.STATS.G9962": "10,5"}
+        with_counters = decode_telemetry_snapshot(counters, timestamp=130.0)
+        assert compute_telemetry_interval(snap_empty1, with_counters) is None
+        assert compute_telemetry_interval(with_counters, snap_empty2) is None
 
 
 # ============================================================================

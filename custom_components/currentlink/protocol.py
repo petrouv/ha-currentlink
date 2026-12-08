@@ -11,7 +11,8 @@ ERROR_SUCCESS = "000"
 ERROR_TOKEN_INVALID = "004"
 ERROR_SESSION_WARMUP = "004"
 ERROR_INVALID_PASSWORD = "006"
-ERROR_UNSUPPORTED = "009"
+# The adapter reports 009 when a reply does not fit its buffer (web UI: ENOMEMORY=9).
+ERROR_OUT_OF_MEMORY = "009"
 
 
 def compute_password_hash(password: str) -> str:

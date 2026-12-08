@@ -35,11 +35,18 @@ MODEL: Final = "PG2400P"
 DEFAULT_NAME: Final = "TP-Link PG2400P"
 
 # Default values and limits
-DEFAULT_SCAN_INTERVAL: Final = 30  # Polling interval in seconds
+# Firmware 1.1.0 reboots the adapter after about 9 600 HTTP requests, so polling is
+# kept cheap: the default interval is 5 minutes and the minimum is 30 seconds.
+DEFAULT_SCAN_INTERVAL: Final = 300  # Polling interval in seconds
 DEFAULT_TIMEOUT: Final = 10.0  # Network request timeout in seconds
-MIN_SCAN_INTERVAL: Final = 15  # Minimum allowed polling interval (15s)
-MAX_SCAN_INTERVAL: Final = 300  # Maximum allowed polling interval (300s)
+MIN_SCAN_INTERVAL: Final = 30  # Minimum allowed polling interval (30s)
+MAX_SCAN_INTERVAL: Final = 3600  # Maximum allowed polling interval (1 hour)
 DEFAULT_PORT: Final = 80  # Default HTTP port of web interface
+# Period of the slow polling tier: telemetry that changes slowly (attenuation,
+# line length, uptime, error counters), the Ethernet port speeds, device identity
+# and the LED state are re-read about once an hour and right after an adapter
+# reboot; every other poll reads only the fast tier.
+STATIC_DATA_REFRESH_INTERVAL: Final = 3600  # seconds
 
 # Supported entity platforms
 PLATFORMS: Final[list[Platform]] = [

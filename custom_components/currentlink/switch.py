@@ -156,7 +156,12 @@ class PG2400PLedSwitch(PG2400POptimisticSwitch):
 
     async def _async_execute_switch(self, enabled: bool) -> bool:
         """Execute LED switch command on device."""
-        return await self.coordinator.client.set_led(enabled)
+        try:
+            return await self.coordinator.client.set_led(enabled)
+        finally:
+            # The adapter may have applied the change even if the reply was lost,
+            # so the next poll re-reads the LED whatever the outcome.
+            self.coordinator.invalidate_led_state()
 
     async def _async_on_success(self, enabled: bool) -> None:
         """Update coordinator cache and request refresh."""

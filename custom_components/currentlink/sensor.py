@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -99,13 +99,20 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[PG2400PSensorEntityDescription, ...] = (
         translation_key="uptime",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
+        # Boot moment from the snapshot's own clock: between readings of the
+        # uptime it is extrapolated, so this value stays put instead of moving
+        # by the delay of every update.
         value_fn=lambda data: (
-            dt_util.utcnow() - timedelta(seconds=data.telemetry.uptime_seconds)
-            if data.telemetry and data.telemetry.uptime_seconds > 0
+            dt_util.utc_from_timestamp(data.telemetry.timestamp - data.telemetry.uptime_seconds)
+            if data.telemetry and (data.telemetry.uptime_seconds or 0) > 0
             else None
         ),
         extra_state_attributes_fn=lambda data: {
-            "uptime_seconds": (round(data.telemetry.uptime_seconds, 1) if data.telemetry else None)
+            "uptime_seconds": (
+                round(data.telemetry.uptime_seconds, 1)
+                if data.telemetry and data.telemetry.uptime_seconds is not None
+                else None
+            )
         },
     ),
     # 3. Physical line & PHY telemetry
@@ -328,9 +335,7 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[PG2400PSensorEntityDescription, ...] = (
             if data.telemetry and data.telemetry.llc_errors
             else 0
         ),
-        extra_state_attributes_fn=lambda data: (
-            data.telemetry.llc_errors if data.telemetry else {}
-        ),
+        extra_state_attributes_fn=lambda data: data.telemetry.llc_errors if data.telemetry else {},
     ),
     # 6. Peer topology
     PG2400PSensorEntityDescription(

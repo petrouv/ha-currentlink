@@ -444,18 +444,18 @@ class TestOptionsFlow:
     @pytest.mark.parametrize(
         "valid_interval",
         [
-            MIN_SCAN_INTERVAL,  # 15
-            16,
-            DEFAULT_SCAN_INTERVAL,  # 30
-            120,
-            299,
-            MAX_SCAN_INTERVAL,  # 300
+            MIN_SCAN_INTERVAL,  # 30
+            MIN_SCAN_INTERVAL + 1,
+            DEFAULT_SCAN_INTERVAL,  # 300
+            1200,
+            MAX_SCAN_INTERVAL - 1,
+            MAX_SCAN_INTERVAL,  # 3600
         ],
     )
     async def test_options_flow_valid_intervals_accepted(
         self, hass: HomeAssistant, valid_interval: int
     ) -> None:
-        """Verify valid intervals within [15, 300] are accepted by options flow."""
+        """Verify intervals within [MIN_SCAN_INTERVAL, MAX_SCAN_INTERVAL] are accepted."""
         entry = MockConfigEntry(
             domain=DOMAIN,
             unique_id=TEST_MAC,
@@ -477,11 +477,12 @@ class TestOptionsFlow:
     @pytest.mark.parametrize(
         "out_of_bounds_interval",
         [
-            10,  # below MIN_SCAN_INTERVAL (15)
+            10,  # below MIN_SCAN_INTERVAL (30)
+            MIN_SCAN_INTERVAL - 1,
             0,  # zero
             -1,  # negative
-            500,  # above MAX_SCAN_INTERVAL (300)
-            1000,
+            MAX_SCAN_INTERVAL + 1,  # above MAX_SCAN_INTERVAL (3600)
+            7200,
         ],
     )
     async def test_options_flow_schema_enforces_boundaries_via_data_entry_flow(
@@ -508,10 +509,11 @@ class TestOptionsFlow:
         "boundary_value",
         [
             10,
+            MIN_SCAN_INTERVAL - 1,
             0,
             -1,
-            500,
-            1000,
+            MAX_SCAN_INTERVAL + 1,
+            7200,
         ],
     )
     async def test_options_flow_step_init_rejects_out_of_bounds_when_called_directly(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
+import time
+from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
+from dataclasses import replace
 from types import TracebackType
 from typing import Any
 
@@ -27,13 +29,17 @@ from .models import (
     QOS_MODE_REVERSE_MAP,
     DeviceInfo,
     PeerLink,
+    PollResult,
     PortStatus,
     PowerlineSettings,
     TelemetrySnapshot,
+    adapter_rebooted,
+    continue_uptime,
     decode_telemetry_snapshot,
 )
 from .protocol import (
     ERROR_INVALID_PASSWORD,
+    ERROR_OUT_OF_MEMORY,
     ERROR_SESSION_WARMUP,
     ERROR_SUCCESS,
     ERROR_TOKEN_INVALID,
@@ -69,29 +75,222 @@ REBOOT_KEY = "SYSTEM.GENERAL.HW_RESET"
 PHY_MODE_KEY = "PHYMNG.GENERAL.RUNNING_PHYMODE_ID"
 AUTOMATIC_COMPATIBILITY_KEY = "INTERFMITIGATION.XDSL.ENABLED"
 
-# 20 verified hidden G.hn Wave-2 telemetry keys
-TELEMETRY_KEYS: tuple[str, ...] = (
-    "DIDMNG.GENERAL.DIDS",
-    "DIDMNG.GENERAL.ACTIVE",
+# G.hn Wave-2 telemetry keys whose values change between polls, in two tiers.
+# The adapter restarts after a fixed number of HTTP requests (firmware 1.1.0), so
+# every poll reads only the fast tier; the slow tier is read about once an hour
+# and right after the adapter reboots (see PG2400PClient.poll).
+FAST_TELEMETRY_KEYS: tuple[str, ...] = (
+    "FLOWMONITOR.INFO.XPUT_INDICATOR",
+    "QOS.STATS.G9962",
+    "MASTERSELECTION.STATS.INFO",
+)
+SLOW_TELEMETRY_KEYS: tuple[str, ...] = (
+    "DIDMNG.GENERAL.AVG_ATTENUATION",
+    "DIDMNG.GENERAL.WIRE_LENGTH",
+    "QOS.STATS.INFO",
+    "QOS.STATS.RX_LLC_ERRORS",
+    "QOS.STATS.CHANNEL_INFO",
+    "ETHIFDRIVER.STATS.INFO",
+)
+# Every telemetry value key (both tiers).
+TELEMETRY_VALUE_KEYS: tuple[str, ...] = (
     "DIDMNG.GENERAL.AVG_ATTENUATION",
     "DIDMNG.GENERAL.WIRE_LENGTH",
     "FLOWMONITOR.INFO.XPUT_INDICATOR",
-    "FLOWMONITOR.STATS.LINK_STATUS_DESC",
     "QOS.STATS.INFO",
-    "QOS.STATS.DESC",
     "QOS.STATS.G9962",
-    "QOS.STATS.G9962_DESC",
     "QOS.STATS.RX_LLC_ERRORS",
-    "QOS.STATS.RX_LLC_ERRORS_DESC",
     "QOS.STATS.CHANNEL_INFO",
-    "QOS.STATS.CHANNEL_INFO_DESC",
     "ETHIFDRIVER.STATS.INFO",
-    "ETHIFDRIVER.STATS.INFO_DESC",
-    "ETHIFDRIVER.STATS.ERRORS",
-    "ETHIFDRIVER.STATS.ERRORS_DESC",
     "MASTERSELECTION.STATS.INFO",
-    "MASTERSELECTION.STATS.DESC",
 )
+# Peer keys, read on every poll. The adapter's own MAC (SYSTEM.PRODUCTION.MAC_ADDR)
+# is not among them: the caller passes the one cached with the device info.
+PEER_KEYS: tuple[str, ...] = (PEER_MACS_KEY, PEER_RX_RATE_KEY, PEER_TX_RATE_KEY)
+
+# Telemetry that every poll reads whatever entities are enabled: it is cheap and
+# the master-loss counter is not worth a decision.
+ALWAYS_READ_KEYS: frozenset[str] = frozenset({"MASTERSELECTION.STATS.INFO"})
+# Pseudo key for the Ethernet port speeds (a POST, read with the slow tier).
+PORT_STATUS_FETCH = "port_status"
+
+_G9962 = "QOS.STATS.G9962"
+_QOS_INFO = "QOS.STATS.INFO"
+_G9962_GROUP = frozenset({_G9962})
+
+# What each entity needs from the adapter, by entity description key. The
+# coordinator reads only the union over the enabled entities (their context);
+# an entity that is disabled in Home Assistant costs no requests. Peer entities
+# and the plc_link / active_peers entities need only the peer keys, which are
+# read on every poll. Uptime also needs G9962: its counters are what reveals a
+# reboot between two readings of the uptime itself.
+ENTITY_FETCH_KEYS: dict[str, frozenset[str]] = {
+    "port1_speed": frozenset({PORT_STATUS_FETCH}),
+    "port2_speed": frozenset({PORT_STATUS_FETCH}),
+    "uptime": frozenset({_QOS_INFO, _G9962}),
+    "attenuation": frozenset({"DIDMNG.GENERAL.AVG_ATTENUATION"}),
+    "wire_length": frozenset({"DIDMNG.GENERAL.WIRE_LENGTH"}),
+    "throughput": frozenset({"FLOWMONITOR.INFO.XPUT_INDICATOR"}),
+    "retransmission_rate": _G9962_GROUP,
+    "receive_bler": _G9962_GROUP,
+    "throughput_tx": _G9962_GROUP,
+    "throughput_rx": _G9962_GROUP,
+    "bytes_tx": _G9962_GROUP,
+    "bytes_rx": _G9962_GROUP,
+    "pkts_tx": _G9962_GROUP,
+    "pkts_rx": _G9962_GROUP,
+    "blocks_tx": _G9962_GROUP,
+    "blocks_rx": _G9962_GROUP,
+    "blocks_rtx": _G9962_GROUP,
+    "blocks_error_rx": _G9962_GROUP,
+    "channel_adaptations": frozenset({"QOS.STATS.CHANNEL_INFO"}),
+    "ethernet_errors": frozenset({"ETHIFDRIVER.STATS.INFO"}),
+    "qos_discarded_pkts": frozenset({_QOS_INFO}),
+    "llc_errors": frozenset({"QOS.STATS.RX_LLC_ERRORS"}),
+}
+
+
+def wanted_fetch_keys(contexts: Iterable[object]) -> frozenset[str] | None:
+    """Return the adapter keys needed by the entity contexts, or None for "everything".
+
+    Contexts are entity description keys. With no contexts (first refresh, before
+    any entity exists) nothing is known to be unneeded, so everything is read.
+    """
+    entity_keys = {c for c in contexts if isinstance(c, str)}
+    if not entity_keys:
+        return None
+    wanted: set[str] = set()
+    for entity_key in entity_keys:
+        wanted |= ENTITY_FETCH_KEYS.get(entity_key, frozenset())
+    return frozenset(wanted)
+
+
+def _wants(wanted: Collection[str] | None, key: str) -> bool:
+    """Return True if the telemetry key is to be read for the wanted set (None: all)."""
+    return wanted is None or key in wanted or key in ALWAYS_READ_KEYS
+
+
+# Column names for the counter series above. They are firmware constants, so the
+# client reads them once and again only after an adapter reboot or on request.
+TELEMETRY_DESC_KEYS: tuple[str, ...] = (
+    "QOS.STATS.G9962_DESC",
+    "QOS.STATS.RX_LLC_ERRORS_DESC",
+    "QOS.STATS.CHANNEL_INFO_DESC",
+    "ETHIFDRIVER.STATS.INFO_DESC",
+)
+
+# All telemetry keys the integration decodes.
+TELEMETRY_KEYS: tuple[str, ...] = TELEMETRY_VALUE_KEYS + TELEMETRY_DESC_KEYS
+_TELEMETRY_KEY_SET: frozenset[str] = frozenset(TELEMETRY_KEYS)
+
+# --- Reply buffer of the adapter's web server ---
+# Firmware 1.1.0 Build 20250710 builds the whole reply to a multi-key GET in a
+# buffer of roughly 512 bytes. A live probe (23.11.2026) got complete replies up
+# to 522 B; a 543 B reply came back as ERROR=009 with one key dropped, and a
+# 525 B reply rebooted the adapter. Keys are therefore batched so that the
+# worst-case reply stays well below that.
+REPLY_HEADER_BYTES = 11  # "ERROR=000\r\n"
+MAX_BATCH_REPLY_BYTES = 450
+NUMBER_FIELD_BYTES = 12  # sign, up to 10 digits of a 32-bit value, separator
+MAC_FIELD_BYTES = 18  # "aa:bb:cc:dd:ee:ff" and separator
+# Extra entries allowed in per-device lists for nodes that join between polls.
+PER_DID_HEADROOM = 4
+
+# Firmware counter series with a fixed number of columns (see the *_DESC keys).
+FIXED_FIELD_COUNTS: dict[str, int] = {
+    "FLOWMONITOR.INFO.XPUT_INDICATOR": 1,
+    "QOS.STATS.INFO": 21,
+    "QOS.STATS.G9962": 23,
+    "QOS.STATS.RX_LLC_ERRORS": 2,
+    "QOS.STATS.CHANNEL_INFO": 10,
+    "ETHIFDRIVER.STATS.INFO": 16,
+    "MASTERSELECTION.STATS.INFO": 3,
+    LOCAL_MAC_KEY: 1,
+}
+
+# Lists with one entry per G.hn device ID: they all have the network's length.
+# Such a key is sized from the longest length seen so far (the list is short
+# right after an adapter reboot and grows back), and it is batched only while the
+# network is not growing: once any list grows (network forming, nodes joining),
+# all of them are read alone until each has read the same length on two polls in
+# a row. A dropped connection during a batch, which is how an overflow reboot
+# looks from here, sends all of them back to single reads too.
+PER_DID_KEYS: frozenset[str] = frozenset(
+    {
+        "DIDMNG.GENERAL.AVG_ATTENUATION",
+        "DIDMNG.GENERAL.WIRE_LENGTH",
+        PEER_MACS_KEY,
+        PEER_RX_RATE_KEY,
+        PEER_TX_RATE_KEY,
+    }
+)
+
+_MAC_VALUE_KEYS: frozenset[str] = frozenset({LOCAL_MAC_KEY, PEER_MACS_KEY})
+
+
+def plan_batches(
+    keys: Sequence[str],
+    line_bytes: Mapping[str, int | None],
+    budget: int = MAX_BATCH_REPLY_BYTES - REPLY_HEADER_BYTES,
+) -> list[list[str]]:
+    """Group keys into GETs whose worst-case reply lines fit the budget.
+
+    line_bytes gives each key's worst-case "KEY=VALUE\r\n" size; None means
+    unknown, and such a key is read on its own. First-fit decreasing; keys keep
+    their original order inside a batch.
+    """
+    order = {key: idx for idx, key in enumerate(keys)}
+    batches: list[list[str]] = []
+    room: list[int] = []
+    sized = sorted(
+        (key for key in keys if line_bytes.get(key) is not None),
+        key=lambda key: -(line_bytes[key] or 0),
+    )
+    for key in sized:
+        size = line_bytes[key] or 0
+        for idx, free in enumerate(room):
+            if size <= free:
+                batches[idx].append(key)
+                room[idx] -= size
+                break
+        else:
+            batches.append([key])
+            room.append(budget - size)
+    batches.extend([key] for key in keys if line_bytes.get(key) is None)
+    for batch in batches:
+        batch.sort(key=order.__getitem__)
+    return batches
+
+
+def parse_peers(values: Mapping[str, str], local_mac: str) -> list[PeerLink]:
+    """Build the peer list from the DIDMNG.GENERAL.* values, skipping zero and own MAC."""
+    local_mac = local_mac.lower()
+    macs = [m.strip().lower() for m in values[PEER_MACS_KEY].split(",") if m.strip()]
+    try:
+        rx_rates = [int(r.strip()) for r in values[PEER_RX_RATE_KEY].split(",") if r.strip()]
+        tx_rates = [int(r.strip()) for r in values[PEER_TX_RATE_KEY].split(",") if r.strip()]
+    except ValueError as exc:
+        raise ResponseFormatError("Peer rate array contains non-integer values") from exc
+
+    if not (len(macs) == len(rx_rates) == len(tx_rates)):
+        raise ResponseFormatError("Peer MAC, RX and TX rate arrays have unequal lengths")
+
+    peers: list[PeerLink] = []
+    for mac, rx_raw, tx_raw in zip(macs, rx_rates, tx_rates, strict=True):
+        if mac in (ZERO_MAC, local_mac):
+            continue
+        peers.append(
+            PeerLink(
+                peer_mac=mac,
+                rx_rate_mbps=rx_raw // RATE_SCALE,
+                tx_rate_mbps=tx_raw // RATE_SCALE,
+                rx_raw=rx_raw,
+                tx_raw=tx_raw,
+                active=True,
+            )
+        )
+    return peers
+
 
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:143.0) Gecko/20100101 Firefox/143.0"
@@ -154,6 +353,22 @@ class PG2400PClient:
         self._owns_session = session is None
         self._token: str | None = None
         self._lock = asyncio.Lock()
+        # HTTP requests sent to the adapter (GET and POST, login and logout
+        # included). The adapter restarts after a fixed number of them.
+        self.requests_made = 0
+        self._telemetry_descriptions: dict[str, str] | None = None
+        self._last_telemetry: TelemetrySnapshot | None = None
+        # Last raw values of the slow tier and when each was read; they are
+        # carried into every poll that does not read that tier.
+        self._slow_values: dict[str, str] = {}
+        self._slow_primed = False
+        self._slow_read_at: dict[str, float] = {}
+        # Number of comma-separated fields last seen per key, for batch sizing.
+        # Longest field count seen per key, and for per-device lists whether the
+        # last read did not grow compared with the one before it.
+        self._field_counts: dict[str, int] = {}
+        self._last_did_counts: dict[str, int] = {}
+        self._did_count_settled: set[str] = set()
 
     @property
     def authenticated(self) -> bool:
@@ -267,10 +482,101 @@ class PG2400PClient:
     # --- Base requests and automatic re-authentication ---
 
     async def query(self, keys: list[str]) -> dict[str, str]:
-        """Query key values via GET /?_t=<token>&KEY1=&KEY2=..."""
+        """Query key values via GET /?_t=<token>&KEY1=&KEY2=...
+
+        The caller is responsible for keeping the reply small enough for the
+        adapter's buffer (see plan_batches); large key sets go through
+        query_batched().
+        """
         if not keys:
             return {}
+        _, values = await self._query_with_status(keys, accept=(ERROR_SUCCESS,))
+        self._raise_on_missing(keys, values)
+        return values
 
+    async def query_batched(self, keys: Sequence[str]) -> dict[str, str]:
+        """Read keys in as few GETs as the adapter's reply buffer safely allows.
+
+        Keys are grouped by worst-case reply size (plan_batches). If the adapter
+        still answers ERROR=009, the keys it dropped are re-read one by one (all
+        keys of the batch if it dropped none).
+        """
+        keys = list(dict.fromkeys(keys))
+        line_bytes = {key: self._worst_case_line_bytes(key) for key in keys}
+        values: dict[str, str] = {}
+        for batch in plan_batches(keys, line_bytes):
+            if len(batch) == 1:
+                got = await self.query(batch)
+            else:
+                got = await self._query_batch(batch)
+            self._learn_field_counts(got)
+            values.update(got)
+        return values
+
+    async def _query_batch(self, batch: list[str]) -> dict[str, str]:
+        """GET a multi-key batch; recover from ERROR=009 with single-key reads."""
+        try:
+            status, got = await self._query_with_status(
+                batch, accept=(ERROR_SUCCESS, ERROR_OUT_OF_MEMORY)
+            )
+        except PG2400PConnectionError:
+            # An oversized reply reboots the adapter, which looks like a timeout
+            # or reset here. Do not trust the per-device list sizes any more.
+            self._did_count_settled.clear()
+            raise
+        if status != ERROR_OUT_OF_MEMORY:
+            self._raise_on_missing(batch, got)
+            return {key: got[key] for key in batch}
+        reread = [key for key in batch if key not in got] or list(batch)
+        _LOGGER.warning(
+            "Reply from %s did not fit the adapter buffer (ERROR=009), "
+            "re-reading %d key(s) one by one: %s",
+            self.host,
+            len(reread),
+            ", ".join(reread),
+        )
+        for key in reread:
+            got.update(await self.query([key]))
+        return {key: got[key] for key in batch}
+
+    def _learn_field_counts(self, values: Mapping[str, str]) -> None:
+        """Remember field counts: the maximum seen, and per-device list growth."""
+        grew = False
+        for key, value in values.items():
+            count = value.count(",") + 1
+            self._field_counts[key] = max(self._field_counts.get(key, 0), count)
+            if key not in PER_DID_KEYS:
+                continue
+            last = self._last_did_counts.get(key)
+            if last is not None and count <= last:
+                self._did_count_settled.add(key)
+            else:
+                self._did_count_settled.discard(key)
+                grew = grew or last is not None
+            self._last_did_counts[key] = count
+        if grew:
+            # All per-device lists have the network's length: one grew, all did.
+            self._did_count_settled.clear()
+
+    def _worst_case_line_bytes(self, key: str) -> int | None:
+        """Worst-case size of the "KEY=VALUE\r\n" reply line, or None if unknown."""
+        field_bytes = MAC_FIELD_BYTES if key in _MAC_VALUE_KEYS else NUMBER_FIELD_BYTES
+        seen = self._field_counts.get(key)
+        if key in PER_DID_KEYS:
+            if seen is None or key not in self._did_count_settled:
+                return None
+            fields = seen + PER_DID_HEADROOM
+        elif key in FIXED_FIELD_COUNTS:
+            fields = max(FIXED_FIELD_COUNTS[key], seen or 0)
+        else:
+            return None
+        # key, "=", fields with separators (the last one has none), CRLF
+        return len(key) + 1 + fields * field_bytes - 1 + 2
+
+    async def _query_with_status(
+        self, keys: Sequence[str], *, accept: tuple[str, ...]
+    ) -> tuple[str, dict[str, str]]:
+        """GET the keys and return the device status with whatever values came back."""
         async with self._lock:
             session = await self._get_session()
             base_url = f"http://{self.host}/"
@@ -280,14 +586,14 @@ class PG2400PClient:
                 params = [("_t", token)] + [(k, "") for k in keys]
                 return await self._raw_get(session, base_url, params=params, headers=headers)
 
-            values = await self._execute_with_reauth(_run_query)
+            return await self._execute_with_reauth(_run_query, accept=accept)
 
-            missing = [k for k in keys if k not in values]
-            if missing:
-                raise ResponseFormatError(
-                    f"Device {self.host} omitted requested key(s): {', '.join(missing)}"
-                )
-            return values
+    def _raise_on_missing(self, keys: Sequence[str], values: Mapping[str, str]) -> None:
+        missing = [k for k in keys if k not in values]
+        if missing:
+            raise ResponseFormatError(
+                f"Device {self.host} omitted requested key(s): {', '.join(missing)}"
+            )
 
     async def post(self, body: dict[str, str] | str) -> dict[str, str]:
         """Send form POST request to /?_t=<token>."""
@@ -306,14 +612,18 @@ class PG2400PClient:
                     headers=headers,
                 )
 
-            return await self._execute_with_reauth(_run_post)
+            _, values = await self._execute_with_reauth(_run_post)
+            return values
 
     async def _execute_with_reauth(
         self,
         operation: Callable[[str], Coroutine[Any, Any, tuple[str, dict[str, str]]]],
-    ) -> dict[str, str]:
+        *,
+        accept: tuple[str, ...] = (ERROR_SUCCESS,),
+    ) -> tuple[str, dict[str, str]]:
         """Execute operation, logging in or re-authenticating if required.
 
+        Returns the device status and values; any status not in accept raises.
         Must be called with self._lock held.
         """
         if self._token is None:
@@ -331,10 +641,10 @@ class PG2400PClient:
             if status == ERROR_TOKEN_INVALID:
                 raise TokenExpiredError(f"Session token expired on {self.host} and relogin failed")
 
-        if status != ERROR_SUCCESS:
+        if status not in accept:
             raise ResponseFormatError(f"Operation failed on {self.host} with device error {status}")
 
-        return values
+        return status, values
 
     # --- Low-level HTTP handlers ---
 
@@ -348,6 +658,7 @@ class PG2400PClient:
         expect_payload: bool = True,
     ) -> tuple[str, dict[str, str]]:
         """Low-level GET request with network exception handling."""
+        self.requests_made += 1
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         try:
             async with session.get(url, params=params, headers=headers, timeout=timeout) as resp:
@@ -374,6 +685,7 @@ class PG2400PClient:
         headers: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str]]:
         """Low-level POST request with network exception handling."""
+        self.requests_made += 1
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         try:
             async with session.post(
@@ -413,54 +725,145 @@ class PG2400PClient:
             ip_address=self.host,
         )
 
-    async def get_peers(self) -> list[PeerLink]:
-        """Fetch remote peer links, excluding fictitious zero and local MAC."""
-        keys = [
-            LOCAL_MAC_KEY,
-            PEER_MACS_KEY,
-            PEER_RX_RATE_KEY,
-            PEER_TX_RATE_KEY,
-        ]
-        values = await self.query(keys)
-        local_mac = values[LOCAL_MAC_KEY].lower()
+    async def get_peers(self, local_mac: str | None = None) -> list[PeerLink]:
+        """Fetch remote peer links, excluding fictitious zero and local MAC.
 
-        macs = [m.strip().lower() for m in values[PEER_MACS_KEY].split(",") if m.strip()]
-        try:
-            rx_rates = [int(r.strip()) for r in values[PEER_RX_RATE_KEY].split(",") if r.strip()]
-            tx_rates = [int(r.strip()) for r in values[PEER_TX_RATE_KEY].split(",") if r.strip()]
-        except ValueError as exc:
-            raise ResponseFormatError("Peer rate array contains non-integer values") from exc
-
-        if not (len(macs) == len(rx_rates) == len(tx_rates)):
-            raise ResponseFormatError("Peer MAC, RX and TX rate arrays have unequal lengths")
-
-        peers: list[PeerLink] = []
-        for mac, rx_raw, tx_raw in zip(macs, rx_rates, tx_rates, strict=True):
-            if mac in (ZERO_MAC, local_mac):
-                continue
-            peers.append(
-                PeerLink(
-                    peer_mac=mac,
-                    rx_rate_mbps=rx_raw // RATE_SCALE,
-                    tx_rate_mbps=tx_raw // RATE_SCALE,
-                    rx_raw=rx_raw,
-                    tx_raw=tx_raw,
-                    active=True,
-                )
-            )
-        return peers
+        local_mac is the adapter's own MAC; if omitted it is read from the adapter.
+        """
+        keys = [*PEER_KEYS] if local_mac else [LOCAL_MAC_KEY, *PEER_KEYS]
+        values = await self.query_batched(keys)
+        return parse_peers(values, local_mac or values[LOCAL_MAC_KEY])
 
     async def get_telemetry(self) -> TelemetrySnapshot:
-        """Fetch 20 hidden G.hn Wave-2 telemetry fields.
+        """Fetch all G.hn Wave-2 telemetry fields (both tiers) and decode them."""
+        _, snapshot, _ = await self._poll(peer_keys=False, slow=True)
+        return snapshot
 
-        Queries are executed sequentially key by key (query([key])) to avoid
-        buffer overflow on the Xtensa microcontroller.
+    async def poll(
+        self,
+        *,
+        local_mac: str,
+        slow: bool = False,
+        wanted: Collection[str] | None = None,
+    ) -> PollResult:
+        """One regular poll: peers and telemetry from as few GETs as possible.
+
+        Every poll reads the peer keys and the fast telemetry tier in one batched
+        read. The slow tier is added when slow is set, on the first poll, and
+        in the same poll in which a reboot is detected; otherwise its last values
+        are carried over and uptime is extrapolated from the last reading.
+
+        wanted limits the optional telemetry keys to those some enabled entity
+        needs (see wanted_fetch_keys); None reads all of them. Peers and the
+        master-loss counter are always read.
+        """
+        values, snapshot, rebooted = await self._poll(peer_keys=True, slow=slow, wanted=wanted)
+        return PollResult(
+            peers=parse_peers(values, local_mac),
+            telemetry=snapshot,
+            rebooted=rebooted,
+            slow_read=any(key in values for key in SLOW_TELEMETRY_KEYS),
+        )
+
+    async def _poll(
+        self,
+        *,
+        peer_keys: bool,
+        slow: bool,
+        wanted: Collection[str] | None = None,
+    ) -> tuple[dict[str, str], TelemetrySnapshot, bool]:
+        """Read keys, decode telemetry and detect a reboot; commit state on success.
+
+        Returns the raw values read (including slow ones if they were read), the
+        snapshot and whether the adapter rebooted since the previous snapshot.
+        """
+        last = self._last_telemetry
+        read_slow = slow or not self._slow_primed
+        slow_keys = [k for k in SLOW_TELEMETRY_KEYS if _wants(wanted, k)]
+        want_now = {k for k in FAST_TELEMETRY_KEYS if _wants(wanted, k)}
+        if read_slow:
+            want_now |= set(slow_keys)
+        keys = [k for k in TELEMETRY_VALUE_KEYS if k in want_now]
+        if peer_keys:
+            keys = [*PEER_KEYS, *keys]
+        values = await self.query_batched(keys)
+
+        slow_values = dict(self._slow_values)
+        slow_read_at = dict(self._slow_read_at)
+        if read_slow:
+            now = time.time()
+            for key in slow_keys:
+                slow_values[key] = values[key]
+                slow_read_at[key] = now
+
+        needed = [d for d in TELEMETRY_DESC_KEYS if _wants(wanted, d.removesuffix("_DESC"))]
+        descriptions = self._telemetry_descriptions
+        snapshot = self._decode(values, slow_values, slow_read_at, descriptions or {}, last)
+        rebooted = (
+            descriptions is not None and last is not None and adapter_rebooted(last, snapshot)
+        )
+        if rebooted:
+            _LOGGER.debug("Adapter %s rebooted, re-reading slow keys and descriptions", self.host)
+            if not read_slow:
+                extra = await self.query_batched(slow_keys)
+                values.update(extra)
+                now = time.time()
+                slow_values = dict(extra)
+                slow_read_at = dict.fromkeys(slow_keys, now)
+                read_slow = True
+            descriptions = None
+        missing = needed if descriptions is None else [d for d in needed if d not in descriptions]
+        if descriptions is None or missing:
+            fetched = await self._query_each(tuple(missing))
+            descriptions = {**(descriptions or {}), **fetched}
+            snapshot = self._decode(values, slow_values, slow_read_at, descriptions, last)
+
+        self._telemetry_descriptions = descriptions
+        self._slow_values = slow_values
+        self._slow_read_at = slow_read_at
+        self._slow_primed = self._slow_primed or read_slow
+        self._last_telemetry = snapshot
+        return values, snapshot, rebooted
+
+    def _decode(
+        self,
+        values: Mapping[str, str],
+        slow_values: Mapping[str, str],
+        slow_read_at: Mapping[str, float],
+        descriptions: Mapping[str, str],
+        last: TelemetrySnapshot | None,
+    ) -> TelemetrySnapshot:
+        """Build a snapshot from fresh values, the carried slow tier and descriptions."""
+        fresh = {k: v for k, v in values.items() if k in _TELEMETRY_KEY_SET}
+        merged = {**slow_values, **fresh, **descriptions}
+        snapshot = decode_telemetry_snapshot(merged, host=self.host)
+        # Slow keys are not stamped with the poll time unless they were read now.
+        key_times = {k: t for k, t in slow_read_at.items() if k in slow_values}
+        snapshot = replace(snapshot, key_times=key_times)
+        uptime_key = "QOS.STATS.INFO"
+        if uptime_key in values:
+            return continue_uptime(last, snapshot)
+        if last is not None and last.uptime_seconds is not None:
+            # Uptime was not read: it kept growing at the pace of the clock, so
+            # the boot moment (timestamp - uptime) stays where it was.
+            advance = snapshot.timestamp - last.timestamp
+            return replace(snapshot, uptime_seconds=last.uptime_seconds + advance)
+        return snapshot
+
+    def invalidate_telemetry_descriptions(self) -> None:
+        """Re-read telemetry column descriptions on the next get_telemetry() call."""
+        self._telemetry_descriptions = None
+
+    async def _query_each(self, keys: tuple[str, ...]) -> dict[str, str]:
+        """Query keys one request per key and return their values.
+
+        Used for keys whose reply size is not bounded by a known field count.
         """
         fields: dict[str, str] = {}
-        for key in TELEMETRY_KEYS:
+        for key in keys:
             res = await self.query([key])
             fields[key] = res[key]
-        return decode_telemetry_snapshot(fields, host=self.host)
+        return fields
 
     async def get_port_status(self) -> PortStatus:
         """Retrieve Ethernet port connection status and speeds."""
@@ -568,14 +971,25 @@ __all__ = [
     "LOCAL_MAC_KEY",
     "LOGIN_PASSWORD_KEY",
     "LOGOUT_COMMAND",
+    "MAX_BATCH_REPLY_BYTES",
+    "ENTITY_FETCH_KEYS",
+    "FAST_TELEMETRY_KEYS",
+    "PEER_KEYS",
     "PEER_MACS_KEY",
     "PEER_RX_RATE_KEY",
     "PEER_TX_RATE_KEY",
     "PG2400PClient",
     "PHY_MODE_KEY",
+    "PORT_STATUS_FETCH",
     "PRODUCT_KEY",
     "RATE_SCALE",
     "REBOOT_KEY",
+    "SLOW_TELEMETRY_KEYS",
+    "TELEMETRY_DESC_KEYS",
     "TELEMETRY_KEYS",
+    "TELEMETRY_VALUE_KEYS",
     "ZERO_MAC",
+    "parse_peers",
+    "plan_batches",
+    "wanted_fetch_keys",
 ]

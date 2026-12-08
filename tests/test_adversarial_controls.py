@@ -60,6 +60,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from mock_client_helpers import bind_real_aux_readers
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.currentlink.client import LED_ENABLE_KEY, PG2400PClient
@@ -110,7 +111,7 @@ def _build_mock_client(
     telemetry: TelemetrySnapshot | None = None,
 ) -> AsyncMock:
     """Создаёт настраиваемый мок клиента PG2400PClient."""
-    client = AsyncMock(spec=PG2400PClient)
+    client = bind_real_aux_readers(AsyncMock(spec=PG2400PClient))
     client.host = TEST_HOST
     client.password = TEST_PASSWORD
     client.get_device_info.return_value = device_info
@@ -184,6 +185,38 @@ class TestAdversarialLedSwitch:
         assert state_after is not None
         assert state_after.state == STATE_OFF
         assert state_after.attributes.get("icon") == "mdi:led-off"
+
+    async def test_switch_timeout_after_adapter_applied_is_corrected_by_next_poll(
+        self,
+        hass: HomeAssistant,
+        sample_snapshot_1: TelemetrySnapshot,
+    ) -> None:
+        """Адаптер выключил LED, но ответ потерялся: следующий опрос перечитывает LED,
+        а не отдаёт кэшированное «включено» до планового перечитывания."""
+        client = _build_mock_client(led_enabled=True, telemetry=sample_snapshot_1)
+
+        async def set_led_applied_but_timed_out(enabled: bool) -> bool:
+            client.query.return_value = {LED_ENABLE_KEY: "1" if enabled else "0"}
+            raise ConnectionTimeoutError("Socket read timeout")
+
+        client.set_led.side_effect = set_led_applied_but_timed_out
+        entry = await _setup_test_integration(hass, client)
+        entity_id = next(
+            s.entity_id for s in hass.states.async_all(SWITCH_DOMAIN) if "led" in s.entity_id
+        )
+
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                SWITCH_DOMAIN,
+                SERVICE_TURN_OFF,
+                {ATTR_ENTITY_ID: entity_id},
+                blocking=True,
+            )
+        assert hass.states.get(entity_id).state == STATE_ON
+
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(entity_id).state == STATE_OFF
 
     async def test_switch_toggle_off_timeout_reverts_state(
         self,

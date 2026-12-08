@@ -22,6 +22,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import entity_registry as er
+from mock_client_helpers import bind_real_aux_readers
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.currentlink.client import LED_ENABLE_KEY, PG2400PClient
@@ -81,7 +82,7 @@ def _build_mock_client(
     led_enabled: bool = True,
 ) -> AsyncMock:
     """Создает мок клиента PG2400PClient со стандартными ответами."""
-    client = AsyncMock(spec=PG2400PClient)
+    client = bind_real_aux_readers(AsyncMock(spec=PG2400PClient))
     client.host = TEST_HOST
     client.password = TEST_PASSWORD
     client.get_device_info.return_value = device_info

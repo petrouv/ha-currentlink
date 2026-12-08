@@ -6,7 +6,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import overload
 
@@ -15,6 +15,26 @@ from .const import RATE_SCALE, ZERO_MAC
 _LOGGER = logging.getLogger(__name__)
 
 MAX_UINT32: int = 1 << 32
+
+# MSEC in QOS.STATS.INFO counts milliseconds since boot modulo one day: on
+# firmware 1.1.0 it dropped to zero 86 400.0 ± 0.3 s after boot three times
+# in a row with no reboot. Uptime is therefore carried across the wrap.
+UPTIME_WRAP_SECONDS: float = 86_400.0
+# Allowed gap between the uptime advance and HA wall-clock time over one poll:
+# request latency, re-authentication and scheduling jitter.
+UPTIME_TOLERANCE_SECONDS: float = 60.0
+# Upper bound on how fast a block or packet counter grows (G.hn blocks,
+# Ethernet frames), used to tell a counter reset from a 32-bit rollover.
+_MAX_COUNTER_RATE_PER_SECOND: int = 5_000_000
+_RESET_G9962_COUNTERS: tuple[str, ...] = ("PKTS_TX", "PKTS_RX", "BLOCKS_TX", "BLOCKS_RX")
+G9962_KEY = "QOS.STATS.G9962"
+ETHIFDRIVER_KEY = "ETHIFDRIVER.STATS.INFO"
+_RESET_ETH_COUNTERS: tuple[str, ...] = (
+    "ETHA Tx packets",
+    "ETHA Rx packets",
+    "ETHB Tx packets",
+    "ETHB Rx packets",
+)
 
 PORT_SPEED_MAP: dict[int, str] = {
     0: "Disconnected",
@@ -133,7 +153,7 @@ class TelemetrySnapshot:
     """Instantaneous snapshot of physical layer telemetry and G.hn counters."""
 
     timestamp: float
-    uptime_seconds: float
+    uptime_seconds: float | None
     attenuation_db: float | None
     wire_length_m: int | None
     xput_indicator_mbps: int
@@ -144,6 +164,13 @@ class TelemetrySnapshot:
     qos_discarded_pkts: int = 0
     llc_errors: dict[str, int] = field(default_factory=dict)
     raw_fields: dict[str, str] = field(default_factory=dict)
+    # When each adapter key was actually read, for keys read less often than
+    # every poll (the slow tier). A key that is not listed was read at timestamp.
+    key_times: dict[str, float] = field(default_factory=dict)
+
+    def read_time(self, key: str) -> float:
+        """Return when the adapter key was last read from the adapter."""
+        return self.key_times.get(key, self.timestamp)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -163,6 +190,18 @@ class TelemetryInterval:
     blocks_error_rx: int
     g9962_deltas: dict[str, int] = field(default_factory=dict)
     master_losses_delta: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class PollResult:
+    """What one regular poll read from the adapter."""
+
+    peers: list[PeerLink]
+    telemetry: TelemetrySnapshot
+    # The adapter rebooted since the previous poll.
+    rebooted: bool = False
+    # The slow tier (rarely changing keys) was read in this poll.
+    slow_read: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -202,6 +241,84 @@ def compute_counter_delta(curr_val: int, prev_val: int) -> int | None:
     return None
 
 
+def _counters_reset(prev: TelemetrySnapshot, curr: TelemetrySnapshot) -> bool:
+    """Return True if a block or packet counter went back further than a rollover allows.
+
+    A series is compared only if it was read again between the two snapshots;
+    the time between those two reads, not between the snapshots, bounds how far
+    a counter can have grown.
+    """
+    for before_map, after_map, keys, source in (
+        (prev.g9962_counters, curr.g9962_counters, _RESET_G9962_COUNTERS, G9962_KEY),
+        (prev.eth_stats, curr.eth_stats, _RESET_ETH_COUNTERS, ETHIFDRIVER_KEY),
+    ):
+        read_gap = curr.read_time(source) - prev.read_time(source)
+        if read_gap <= 0 and source in curr.key_times:
+            continue  # the same reading carried over: nothing new to compare
+        # A rollover needs the old value within one interval's growth of 2^32. For long
+        # gaps that bound reaches zero, so it is kept in the upper half of the range:
+        # a counter that fell from the lower half was reset, whatever the interval.
+        rollover_floor = max(
+            MAX_UINT32 - _MAX_COUNTER_RATE_PER_SECOND * max(read_gap, 1.0),
+            MAX_UINT32 // 2,
+        )
+        for key in keys:
+            before = before_map.get(key)
+            after = after_map.get(key)
+            if before is not None and after is not None and after < before < rollover_floor:
+                return True
+    return False
+
+
+def continue_uptime(prev: TelemetrySnapshot | None, curr: TelemetrySnapshot) -> TelemetrySnapshot:
+    """Carry the uptime of curr across the firmware's one-day wrap.
+
+    curr holds the raw firmware value (seconds since boot modulo one day);
+    prev is the previous snapshot as returned by this function. If the
+    adapter kept running, its uptime advanced by the wall-clock time between
+    the snapshots plus whole days, and the result continues prev's uptime.
+    If it rebooted (block or packet counters reset, or no whole number of
+    wraps fits), the raw value is the uptime since the new boot and curr is
+    returned unchanged.
+
+    An adapter that was up for more than a day before the first snapshot is
+    known only modulo one day.
+    """
+    if prev is None or prev.uptime_seconds is None or curr.uptime_seconds is None:
+        return curr
+    if _counters_reset(prev, curr):
+        return curr
+
+    elapsed = curr.timestamp - prev.timestamp
+    step = curr.uptime_seconds - prev.uptime_seconds % UPTIME_WRAP_SECONDS
+    wraps = max(0 if step >= 0 else 1, round((elapsed - step) / UPTIME_WRAP_SECONDS))
+    advance = step + wraps * UPTIME_WRAP_SECONDS
+    if advance < elapsed - UPTIME_TOLERANCE_SECONDS:
+        return curr  # uptime fell behind the clock: a new boot
+    if wraps and advance > elapsed + UPTIME_TOLERANCE_SECONDS:
+        return curr  # uptime went back and no whole wrap fits: a new boot
+    return replace(curr, uptime_seconds=prev.uptime_seconds + advance)
+
+
+def adapter_rebooted(prev: TelemetrySnapshot, curr: TelemetrySnapshot) -> bool:
+    """Return True if the adapter rebooted between two snapshots.
+
+    Expects uptimes made continuous by continue_uptime(). While the adapter
+    runs, its boot moment (timestamp - uptime) stays put; a reboot moves it
+    forward. Uptime going backwards and block or packet counters resetting
+    also count as a reboot.
+    """
+    if _counters_reset(prev, curr):
+        return True
+    if prev.uptime_seconds is None or curr.uptime_seconds is None:
+        return False
+    if curr.uptime_seconds < prev.uptime_seconds:
+        return True
+    prev_boot = prev.timestamp - prev.uptime_seconds
+    curr_boot = curr.timestamp - curr.uptime_seconds
+    return curr_boot - prev_boot > UPTIME_TOLERANCE_SECONDS
+
+
 def compute_telemetry_interval(
     prev: TelemetrySnapshot,
     curr: TelemetrySnapshot,
@@ -219,18 +336,30 @@ def compute_telemetry_interval(
         TelemetryInterval with calculated throughput and BLER, or None
         on reset/reboot or non-positive duration.
     """
-    # 1. Detect adapter reboot via monotonic uptime
-    if curr.uptime_seconds < prev.uptime_seconds:
+    # 1. Detect adapter reboot (boot moment moved, counters reset)
+    if adapter_rebooted(prev, curr):
         _LOGGER.info(
-            "Detected TP-Link PG2400P reboot (uptime %.1f < %.1f s). Resetting baseline.",
+            "Detected TP-Link PG2400P reboot (uptime %s s, was %s s). Resetting baseline.",
             curr.uptime_seconds,
             prev.uptime_seconds,
         )
         return None
 
+    # G.9962 counters are read only while some enabled entity needs them.
+    if not prev.g9962_counters or not curr.g9962_counters:
+        return None
+
     # 2. Determine interval duration
-    uptime_delta = curr.uptime_seconds - prev.uptime_seconds
-    duration = uptime_delta if 0.5 <= uptime_delta <= 3600.0 else (curr.timestamp - prev.timestamp)
+    uptime_delta = (
+        curr.uptime_seconds - prev.uptime_seconds
+        if curr.uptime_seconds is not None and prev.uptime_seconds is not None
+        else None
+    )
+    duration = (
+        uptime_delta
+        if uptime_delta is not None and 0.5 <= uptime_delta <= 3600.0
+        else (curr.timestamp - prev.timestamp)
+    )
 
     if duration <= 0:
         _LOGGER.debug("Telemetry interval <= 0 seconds. Skipping delta calculation.")
@@ -295,6 +424,26 @@ def _parse_csv_integers(raw_str: str) -> list[int]:
     return result
 
 
+def _peer_slot_value(raw_str: str, *, upper_bound: int | None = None) -> int | None:
+    """Pick the remote peer's entry from a per-device (DIDMNG.GENERAL.*) list.
+
+    Entry 0 is a placeholder and the adapter's own entry is always 0; which slot
+    is the adapter's own depends on the order devices joined the network, so it
+    swaps when an adapter reboots. The peer is therefore the positive entry
+    among slots 1 and up. With several peers the largest value is reported
+    (the worst line). Values outside (0, upper_bound) mean "not measured".
+    """
+    candidates: list[int] = []
+    for item in raw_str.split(",")[1:]:
+        try:
+            value = int(item.strip())
+        except ValueError:
+            continue
+        if value > 0 and (upper_bound is None or value < upper_bound):
+            candidates.append(value)
+    return max(candidates) if candidates else None
+
+
 def _parse_csv_strings(raw_str: str) -> list[str]:
     """Parse comma-separated values string into a list of strings."""
     if not raw_str:
@@ -340,7 +489,7 @@ def decode_telemetry_snapshot(
     host: str = "",
     timestamp: float | None = None,
 ) -> TelemetrySnapshot:
-    """Decode 20 adapter response fields into a TelemetrySnapshot structure.
+    """Decode adapter telemetry fields into a TelemetrySnapshot structure.
 
     Supports invocations as decode_telemetry_snapshot(host, fields)
     and decode_telemetry_snapshot(fields).
@@ -368,24 +517,17 @@ def decode_telemetry_snapshot(
     # 1. Adapter uptime (MSEC from QOS.STATS.INFO)
     qos_info_raw = raw_fields.get("QOS.STATS.INFO", "")
     qos_info_vals = _parse_csv_integers(qos_info_raw)
-    uptime_seconds = qos_info_vals[1] / 1000.0 if len(qos_info_vals) > 1 else current_ts
+    uptime_seconds = qos_info_vals[1] / 1000.0 if len(qos_info_vals) > 1 else None
     qos_discarded_pkts = qos_info_vals[2] if len(qos_info_vals) > 2 else 0
 
-    # 2. Attenuation (DIDMNG.GENERAL.AVG_ATTENUATION)
-    atten_vals = _parse_csv_integers(raw_fields.get("DIDMNG.GENERAL.AVG_ATTENUATION", ""))
-    peer_atten_raw = (
-        atten_vals[2] if len(atten_vals) >= 3 else (atten_vals[-1] if atten_vals else 0)
+    # 2. Attenuation (DIDMNG.GENERAL.AVG_ATTENUATION), tenths of dB; >= 2000 means "not measured"
+    peer_atten_raw = _peer_slot_value(
+        raw_fields.get("DIDMNG.GENERAL.AVG_ATTENUATION", ""), upper_bound=2000
     )
-    attenuation_db: float | None
-    if peer_atten_raw <= 0 or peer_atten_raw >= 2000:
-        attenuation_db = None
-    else:
-        attenuation_db = round(peer_atten_raw / 10.0, 1)
+    attenuation_db = round(peer_atten_raw / 10.0, 1) if peer_atten_raw is not None else None
 
-    # 3. Wire length (DIDMNG.GENERAL.WIRE_LENGTH)
-    wire_vals = _parse_csv_integers(raw_fields.get("DIDMNG.GENERAL.WIRE_LENGTH", ""))
-    peer_wire_raw = wire_vals[2] if len(wire_vals) >= 3 else (wire_vals[-1] if wire_vals else 0)
-    wire_length_m: int | None = peer_wire_raw if peer_wire_raw > 0 else None
+    # 3. Wire length (DIDMNG.GENERAL.WIRE_LENGTH), metres
+    wire_length_m = _peer_slot_value(raw_fields.get("DIDMNG.GENERAL.WIRE_LENGTH", ""))
 
     # 4. Application throughput (FLOWMONITOR.INFO.XPUT_INDICATOR)
     xput_raw = raw_fields.get("FLOWMONITOR.INFO.XPUT_INDICATOR", "0").strip()
@@ -449,6 +591,7 @@ __all__ = [
     "PG2400PData",
     "PORT_SPEED_MAP",
     "PeerLink",
+    "PollResult",
     "PortSpeedCode",
     "PortStatus",
     "PowerlineSettings",
@@ -457,8 +600,12 @@ __all__ = [
     "RATE_SCALE",
     "TelemetryInterval",
     "TelemetrySnapshot",
+    "UPTIME_TOLERANCE_SECONDS",
+    "UPTIME_WRAP_SECONDS",
     "ZERO_MAC",
+    "adapter_rebooted",
     "compute_counter_delta",
     "compute_telemetry_interval",
+    "continue_uptime",
     "decode_telemetry_snapshot",
 ]

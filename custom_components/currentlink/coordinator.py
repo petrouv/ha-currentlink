@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import timedelta
 
 import aiohttp
@@ -11,10 +12,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import LED_ENABLE_KEY, PG2400PClient
-from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .client import PORT_STATUS_FETCH, PG2400PClient, wanted_fetch_keys
+from .const import (
+    CONF_SCAN_INTERVAL,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    MIN_SCAN_INTERVAL,
+    STATIC_DATA_REFRESH_INTERVAL,
+)
 from .errors import AuthenticationError, PG2400PError
 from .models import (
+    DeviceInfo,
     PG2400PData,
     PortStatus,
     PowerlineSettings,
@@ -50,12 +58,29 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self.client = client
         self._prev_telemetry: TelemetrySnapshot | None = None
         self._powerline_settings: PowerlineSettings | None = None
+        # Each poll is an HTTP burst against the adapter's web server, and
+        # firmware 1.1.0 reboots after a fixed number of them, so data that
+        # rarely changes is cached and re-read only every few polls.
+        self._device_info: DeviceInfo | None = None
+        self._led_enabled: bool | None = None
+        self._led_stale = True
+        # Port speeds change rarely too: read with the slow tier.
+        self._port_status: PortStatus | None = None
+        self._port_stale = True
+        self._polls_since_static_refresh = 0
 
-        scan_interval_sec: int = entry.options.get(
-            CONF_SCAN_INTERVAL,
-            entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+        # Records saved before the minimum was raised may hold a shorter interval.
+        scan_interval_sec: int = max(
+            MIN_SCAN_INTERVAL,
+            entry.options.get(
+                CONF_SCAN_INTERVAL,
+                entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            ),
         )
         update_interval = timedelta(seconds=scan_interval_sec)
+        self._static_refresh_polls = max(
+            1, math.ceil(STATIC_DATA_REFRESH_INTERVAL / max(scan_interval_sec, 1))
+        )
 
         super().__init__(
             hass,
@@ -67,12 +92,54 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
 
     async def _async_update_data(self) -> PG2400PData:
         """Poll adapter and construct aggregated state."""
+        requests_before = self._request_count()
         try:
-            device_info = await self.client.get_device_info()
-            peers = await self.client.get_peers()
-            telemetry = await self.client.get_telemetry()
-            port_status = await self._async_fetch_port_status()
-            led_enabled = await self._async_fetch_led_state()
+            slow_due = self._static_refresh_due()
+            # Entities disabled in Home Assistant need nothing from the adapter;
+            # before the first entity exists everything is read.
+            wanted = wanted_fetch_keys(self.async_contexts())
+            refreshed_static = False
+            if self._device_info is None:
+                # The first poll needs the adapter's own MAC to sort out its peers.
+                await self._async_refresh_static_data()
+                refreshed_static = True
+            assert self._device_info is not None
+
+            result = await self.client.poll(
+                local_mac=self._device_info.mac_address,
+                slow=slow_due or refreshed_static,
+                wanted=wanted,
+            )
+            telemetry = result.telemetry
+            peers = result.peers
+            if result.rebooted:
+                # The client has already taken the post-reboot snapshot as its baseline, so
+                # a failure below must not lose the reboot: the next poll re-reads the slow
+                # tier and static data (which also marks the LED and ports stale).
+                self._polls_since_static_refresh = self._static_refresh_polls
+            if (slow_due or result.rebooted) and not refreshed_static:
+                await self._async_refresh_static_data()
+            device_info = self._device_info
+
+            if self._port_stale and (wanted is None or PORT_STATUS_FETCH in wanted):
+                self._port_stale = False
+                self._port_status = await self._async_fetch_port_status()
+                if self._port_status is None:
+                    self._port_stale = True  # unreadable: retry on the next poll
+            port_status = self._port_status
+
+            if self._led_stale:
+                # Cleared before the read, so an invalidate_led_state() that lands
+                # while the read is in flight is not lost.
+                self._led_stale = False
+                try:
+                    self._led_enabled = await self._async_fetch_led_state()
+                except BaseException:
+                    self._led_stale = True
+                    raise
+                if self._led_enabled is None:
+                    self._led_stale = True  # unreadable: retry on the next poll
+            led_enabled = self._led_enabled
 
             if self._powerline_settings is None:
                 try:
@@ -122,6 +189,8 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 telemetry_interval = None
 
         self._prev_telemetry = telemetry
+        self._polls_since_static_refresh += 1
+        self._log_request_budget(requests_before)
 
         return PG2400PData(
             device_info=device_info,
@@ -131,6 +200,23 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             telemetry_interval=telemetry_interval,
             led_enabled=led_enabled,
             settings=self._powerline_settings,
+        )
+
+    def _request_count(self) -> int | None:
+        """Return the client's HTTP request counter, if it keeps one."""
+        count = getattr(self.client, "requests_made", None)
+        return count if isinstance(count, int) else None
+
+    def _log_request_budget(self, before: int | None) -> None:
+        """Log how many HTTP requests this poll cost: the adapter's lifetime depends on it."""
+        total = self._request_count()
+        if before is None or total is None:
+            return
+        _LOGGER.debug(
+            "Poll of %s used %d HTTP request(s), %d since the integration started",
+            self.client.host,
+            total - before,
+            total,
         )
 
     async def async_refresh_settings(self) -> None:
@@ -156,18 +242,32 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 exc,
             )
 
+    async def _async_refresh_static_data(self) -> None:
+        """Re-read device identity; port speeds and LED state are re-read in the same poll."""
+        device_info = await self.client.get_device_info()
+        if self._device_info is not None and device_info.fw_version != self._device_info.fw_version:
+            # Firmware changed: telemetry column names may have changed with it.
+            self.client.invalidate_telemetry_descriptions()
+        self._device_info = device_info
+        self._led_stale = True
+        self._port_stale = True
+        self._polls_since_static_refresh = 0
+
+    def _static_refresh_due(self) -> bool:
+        """Return True when the slow tier and static data are due for a re-read."""
+        return (
+            self._device_info is None
+            or self._polls_since_static_refresh >= self._static_refresh_polls
+        )
+
+    def invalidate_led_state(self) -> None:
+        """Re-read the LED state on the next poll (e.g. after it was switched)."""
+        self._led_stale = True
+
     async def _async_fetch_port_status(self) -> PortStatus | None:
         """Fetch status of physical Ethernet ports on adapter."""
         try:
-            if hasattr(self.client, "get_port_status"):
-                res = await self.client.get_port_status()
-                if isinstance(res, PortStatus):
-                    return res
-            # Fallback for unconfigured mocks in test suite or raw post
-            raw = await self.client.post({"COMMAND": "lan link speed"})
-            p1 = int(raw.get("PORT1", 0))
-            p2 = int(raw.get("PORT2", 0))
-            return PortStatus.from_codes(p1, p2)
+            return await self.client.get_port_status()
         except AuthenticationError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -181,18 +281,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
     async def _async_fetch_led_state(self) -> bool | None:
         """Fetch adapter LED status."""
         try:
-            if hasattr(self.client, "get_led_state"):
-                res = await self.client.get_led_state()
-                if isinstance(res, bool):
-                    return res
-            # Fallback for unconfigured mocks in test suite or raw query
-            raw = await self.client.query([LED_ENABLE_KEY])
-            val = raw.get(LED_ENABLE_KEY, "").strip().upper()
-            if val in ("1", "ON", "TRUE", "YES"):
-                return True
-            if val in ("0", "OFF", "FALSE", "NO"):
-                return False
-            return None
+            return await self.client.get_led_state()
         except AuthenticationError:
             raise
         except Exception as exc:  # noqa: BLE001

@@ -463,9 +463,10 @@ async def test_options_flow_boundary_intervals_accepted(
     "invalid_input",
     [
         {CONF_SCAN_INTERVAL: 10},
+        {CONF_SCAN_INTERVAL: MIN_SCAN_INTERVAL - 1},
         {CONF_SCAN_INTERVAL: 0},
         {CONF_SCAN_INTERVAL: -5},
-        {CONF_SCAN_INTERVAL: 500},
+        {CONF_SCAN_INTERVAL: MAX_SCAN_INTERVAL + 1},
         {CONF_SCAN_INTERVAL: "invalid"},
         {CONF_SCAN_INTERVAL: None},
         {},

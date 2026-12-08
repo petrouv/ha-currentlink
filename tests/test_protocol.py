@@ -14,10 +14,10 @@ from custom_components.currentlink.errors import (
 )
 from custom_components.currentlink.protocol import (
     ERROR_INVALID_PASSWORD,
+    ERROR_OUT_OF_MEMORY,
     ERROR_SESSION_WARMUP,
     ERROR_SUCCESS,
     ERROR_TOKEN_INVALID,
-    ERROR_UNSUPPORTED,
     compute_password_hash,
     parse_response,
 )
@@ -75,9 +75,9 @@ class TestParseResponseValid:
         assert data == {}
 
     def test_unsupported_code(self) -> None:
-        """Ответ с кодом ERROR=009 (неподдерживаемый запрос)."""
+        """Ответ с кодом ERROR=009 (ответ не влез в буфер адаптера)."""
         code, data = parse_response("ERROR=009\r\n")
-        assert code == ERROR_UNSUPPORTED
+        assert code == ERROR_OUT_OF_MEMORY
         assert data == {}
 
     def test_invalid_password_with_login_times(self) -> None:
