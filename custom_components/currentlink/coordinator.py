@@ -12,6 +12,8 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import (
@@ -21,12 +23,14 @@ from .client import (
     wanted_fetch_keys,
 )
 from .const import (
+    BOOT_MOMENT_TOLERANCE_SECONDS,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     ERROR_RATE_WINDOW_SECONDS,
     MIN_SCAN_INTERVAL,
     STATIC_DATA_REFRESH_INTERVAL,
+    STORAGE_VERSION,
 )
 from .errors import AuthenticationError, PG2400PError
 from .models import (
@@ -38,6 +42,7 @@ from .models import (
     TelemetryInterval,
     TelemetrySnapshot,
     compute_telemetry_interval,
+    remembered_counters,
     trim_rate_window,
     window_error_rates,
 )
@@ -45,6 +50,11 @@ from .models import (
 _LOGGER = logging.getLogger(__name__)
 
 type PG2400PConfigEntry = ConfigEntry[PG2400PDataUpdateCoordinator]
+
+
+def storage_key(entry: ConfigEntry) -> str:
+    """Name of the storage file with this entry's remembered data."""
+    return f"{DOMAIN}.{entry.entry_id}"
 
 
 class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
@@ -70,6 +80,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self._prev_telemetry: TelemetrySnapshot | None = None
         self._rate_window: deque[TelemetrySnapshot] = deque()
         self._powerline_settings: PowerlineSettings | None = None
+        self._settings_stale = False
         # Each poll is an HTTP burst against the adapter's web server, and
         # firmware 1.1.0 reboots after a fixed number of them, so data that
         # rarely changes is cached and re-read only every few polls.
@@ -82,7 +93,15 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
         self._port_status: PortStatus | None = None
         self._port_stale = True
         self._polls_since_static_refresh = 0
-        self._boot_request_baseline = 0
+        # None until the first poll: it estimates the requests sent before the integration started.
+        self._boot_request_baseline: int | None = None
+        self._scan_interval_sec = 0
+        # The firmware reports uptime modulo one day, so the boot moment of an adapter that has been
+        # up for days is lost when Home Assistant restarts: it is kept in a Store.
+        self._store: Store[dict[str, float]] = Store(hass, STORAGE_VERSION, storage_key(entry))
+        self._boot_loaded = False
+        self._saved_boot: float | None = None
+        self._saved_counters: dict[str, float] = {}
 
         # Records saved before the minimum was raised may hold a shorter interval.
         scan_interval_sec: int = max(
@@ -93,6 +112,7 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             ),
         )
         update_interval = timedelta(seconds=scan_interval_sec)
+        self._scan_interval_sec = scan_interval_sec
         self._static_refresh_polls = max(
             1, math.ceil(STATIC_DATA_REFRESH_INTERVAL / max(scan_interval_sec, 1))
         )
@@ -108,15 +128,18 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
     async def _async_update_data(self) -> PG2400PData:
         """Poll adapter and construct aggregated state."""
         requests_before = self._request_count()
+        if not self._boot_loaded:
+            await self._async_load_boot_moment()
         try:
             slow_due = self._static_refresh_due()
             # Entities disabled in Home Assistant need nothing from the adapter;
             # before the first entity exists everything is read.
             wanted = wanted_fetch_keys(self.async_contexts())
             refreshed_static = False
+            firmware_changed = False
             if self._device_info is None:
                 # The first poll needs the adapter's own MAC to sort out its peers.
-                await self._async_refresh_static_data()
+                firmware_changed = await self._async_refresh_static_data()
                 refreshed_static = True
             assert self._device_info is not None
 
@@ -129,19 +152,34 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             peers = result.peers
             if result.rebooted:
                 self._boot_request_baseline = requests_before or 0
+                # Radio settings may have been changed on the adapter (web interface,
+                # reset) since they were read: re-read them in this poll.
+                self._settings_stale = True
                 # The client has already taken the post-reboot snapshot as its baseline, so
                 # a failure below must not lose the reboot: the next poll re-reads the slow
                 # tier and static data (which also marks the LED and ports stale).
                 self._polls_since_static_refresh = self._static_refresh_polls
+            if self._boot_request_baseline is None:
+                # First poll since Home Assistant started: the adapter has been counting
+                # requests since it booted, so assume it was polled at this pace all along.
+                self._boot_request_baseline = -self._estimate_requests_before_start(telemetry)
             if (slow_due or result.rebooted) and not refreshed_static:
-                await self._async_refresh_static_data()
+                firmware_changed = await self._async_refresh_static_data()
             device_info = self._device_info
 
             if self._port_stale and (wanted is None or PORT_STATUS_FETCH in wanted):
+                # Cleared before the read, so that an authentication error does not leave
+                # the ports unread until the next hour.
                 self._port_stale = False
-                self._port_status = await self._async_fetch_port_status()
-                if self._port_status is None:
-                    self._port_stale = True  # unreadable: retry on the next poll
+                try:
+                    port_status = await self._async_fetch_port_status()
+                except BaseException:
+                    self._port_stale = True
+                    raise
+                if port_status is None:
+                    self._port_stale = True  # unreadable: retry, and keep the last good value
+                else:
+                    self._port_status = port_status
             port_status = self._port_status
 
             if self._led_stale:
@@ -149,12 +187,14 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 # while the read is in flight is not lost.
                 self._led_stale = False
                 try:
-                    self._led_enabled = await self._async_fetch_led_state()
+                    led_enabled = await self._async_fetch_led_state()
                 except BaseException:
                     self._led_stale = True
                     raise
-                if self._led_enabled is None:
-                    self._led_stale = True  # unreadable: retry on the next poll
+                if led_enabled is None:
+                    self._led_stale = True  # unreadable: retry, and keep the last good value
+                else:
+                    self._led_enabled = led_enabled
             led_enabled = self._led_enabled
 
             if self._schedule_stale and (wanted is None or REBOOT_SCHEDULE_FETCH in wanted):
@@ -168,9 +208,10 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                     self._schedule_stale = True  # unreadable: retry on the next poll
             reboot_schedule = self._reboot_schedule
 
-            if self._powerline_settings is None:
+            if self._powerline_settings is None or self._settings_stale:
                 try:
                     self._powerline_settings = await self.client.get_powerline_settings()
+                    self._settings_stale = False
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug(
                         "Failed to read radio settings for %s: %s",
@@ -216,7 +257,12 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 telemetry_interval = None
 
         telemetry_interval = self._with_window_rates(telemetry, telemetry_interval)
+        await self._async_remember_boot_moment(telemetry)
         self._prev_telemetry = telemetry
+        if firmware_changed:
+            # This snapshot was decoded with the old column names: it is no baseline.
+            self._prev_telemetry = None
+            self._rate_window.clear()
         self._polls_since_static_refresh += 1
         self._log_request_budget(requests_before)
 
@@ -256,6 +302,51 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
             rate_window_seconds=span,
         )
 
+    async def _async_load_boot_moment(self) -> None:
+        """Hand the boot moment remembered before the restart to the client."""
+        self._boot_loaded = True
+        try:
+            stored = await self._store.async_load()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not load the boot moment for %s: %s", self.client.host, exc)
+            return
+        boot = stored.get("boot") if isinstance(stored, dict) else None
+        if isinstance(boot, (int, float)) and not isinstance(boot, bool):
+            self._saved_boot = float(boot)
+            counters = stored.get("counters")
+            self._saved_counters = (
+                {
+                    str(key): float(value)
+                    for key, value in counters.items()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)
+                }
+                if isinstance(counters, dict)
+                else {}
+            )
+            set_known_boot = getattr(self.client, "set_known_boot", None)
+            if callable(set_known_boot):
+                set_known_boot(self._saved_boot, self._saved_counters)
+
+    async def _async_remember_boot_moment(self, telemetry: TelemetrySnapshot) -> None:
+        """Save the boot moment when it changed, and the counters with each hourly refresh."""
+        if telemetry.uptime_seconds is None:
+            return
+        boot = telemetry.timestamp - telemetry.uptime_seconds
+        boot_changed = (
+            self._saved_boot is None or abs(boot - self._saved_boot) > BOOT_MOMENT_TOLERANCE_SECONDS
+        )
+        # The counters saved with the boot let a restart tell a new boot at the same time of
+        # day from the old one; they are refreshed once per slow refresh (0 polls since it).
+        counters = remembered_counters(telemetry)
+        if not boot_changed and not (self._polls_since_static_refresh == 0 and counters):
+            return
+        self._saved_boot = boot if boot_changed else self._saved_boot
+        self._saved_counters = counters
+        try:
+            await self._store.async_save({"boot": self._saved_boot, "counters": counters})
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not save the boot moment for %s: %s", self.client.host, exc)
+
     def _request_count(self) -> int | None:
         """Return the client's HTTP request counter, if it keeps one."""
         count = getattr(self.client, "requests_made", None)
@@ -264,11 +355,22 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
     def _requests_since_boot(self) -> int | None:
         """Requests sent since the adapter booted, as far as this integration knows.
 
-        A lower bound: requests before the integration started and the adapter's own
-        web interface are not counted, and a restart of Home Assistant starts it at zero.
+        Requests before the integration started are estimated from the adapter's uptime
+        and the polling interval; the adapter's own web interface is not counted.
         """
         total = self._request_count()
-        return None if total is None else max(0, total - self._boot_request_baseline)
+        if total is None or self._boot_request_baseline is None:
+            return None
+        return max(0, total - self._boot_request_baseline)
+
+    def _estimate_requests_before_start(self, telemetry: TelemetrySnapshot) -> int:
+        """Estimate the requests sent to the adapter before this integration instance started."""
+        uptime = telemetry.uptime_seconds
+        if not uptime or uptime <= 0 or self._scan_interval_sec <= 0:
+            return 0
+        # Per poll: the two regular GETs; per hour: the slow tier adds about six more.
+        estimate = uptime / self._scan_interval_sec * 2 + uptime / STATIC_DATA_REFRESH_INTERVAL * 6
+        return int(estimate)
 
     def _log_request_budget(self, before: int | None) -> None:
         """Log how many HTTP requests this poll cost: the adapter's lifetime depends on it."""
@@ -307,17 +409,32 @@ class PG2400PDataUpdateCoordinator(DataUpdateCoordinator[PG2400PData]):
                 exc,
             )
 
-    async def _async_refresh_static_data(self) -> None:
-        """Re-read device identity; port speeds and LED state are re-read in the same poll."""
+    async def _async_refresh_static_data(self) -> bool:
+        """Re-read device identity; port speeds and LED state are re-read in the same poll.
+
+        Returns True if the firmware version changed.
+        """
         device_info = await self.client.get_device_info()
-        if self._device_info is not None and device_info.fw_version != self._device_info.fw_version:
-            # Firmware changed: telemetry column names may have changed with it.
+        firmware_changed = (
+            self._device_info is not None and device_info.fw_version != self._device_info.fw_version
+        )
+        if firmware_changed:
+            # Telemetry column names may have changed with the firmware.
             self.client.invalidate_telemetry_descriptions()
+            self._update_device_registry(device_info)
         self._device_info = device_info
         self._led_stale = True
         self._port_stale = True
         self._schedule_stale = True
         self._polls_since_static_refresh = 0
+        return firmware_changed
+
+    def _update_device_registry(self, device_info: DeviceInfo) -> None:
+        """Push a changed firmware version into the device registry."""
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(identifiers={(DOMAIN, device_info.mac_address.lower())})
+        if device is not None:
+            registry.async_update_device(device.id, sw_version=device_info.fw_version)
 
     def _static_refresh_due(self) -> bool:
         """Return True when the slow tier and static data are due for a re-read."""

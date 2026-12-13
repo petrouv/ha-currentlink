@@ -35,7 +35,7 @@ def bind_real_aux_readers(client: AsyncMock) -> AsyncMock:
         rebooted = previous is not None and adapter_rebooted(previous, telemetry)
         peers = await client.get_peers()
         last["telemetry"] = telemetry
-        return PollResult(peers=peers, telemetry=telemetry, rebooted=rebooted, slow_read=slow)
+        return PollResult(peers=peers, telemetry=telemetry, rebooted=rebooted)
 
     client.get_port_status.side_effect = _get_port_status
     client.get_led_state.side_effect = _get_led_state

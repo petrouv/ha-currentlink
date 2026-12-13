@@ -9,6 +9,7 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .client import PG2400PClient
@@ -16,8 +17,9 @@ from .const import (
     DEFAULT_TIMEOUT,
     DOMAIN,
     PLATFORMS,
+    STORAGE_VERSION,
 )
-from .coordinator import PG2400PConfigEntry, PG2400PDataUpdateCoordinator
+from .coordinator import PG2400PConfigEntry, PG2400PDataUpdateCoordinator, storage_key
 from .errors import (
     AuthenticationError,
     ConnectionTimeoutError,
@@ -122,7 +124,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: PG2400PConfigEntry) -> b
 
     # Initial coordinator poll: raises ConfigEntryAuthFailed on auth error or
     # ConfigEntryNotReady on connection failure for automatic retry.
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        # Home Assistant retries the setup with a new client: do not leave this
+        # one's session open on the adapter.
+        await client.close()
+        raise
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     entry.runtime_data = coordinator
@@ -165,3 +173,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: PG2400PConfigEntry) -> 
             hass.data.pop(DOMAIN)
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: PG2400PConfigEntry) -> None:
+    """Delete the data remembered for a removed config entry."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry)).async_remove()

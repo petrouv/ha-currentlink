@@ -37,10 +37,12 @@ from .models import (
     adapter_rebooted,
     continue_uptime,
     decode_telemetry_snapshot,
+    uptime_from_known_boot,
 )
 from .protocol import (
     ERROR_INVALID_PASSWORD,
     ERROR_OUT_OF_MEMORY,
+    ERROR_SESSION_REJECTED,
     ERROR_SESSION_WARMUP,
     ERROR_SUCCESS,
     ERROR_TOKEN_INVALID,
@@ -372,6 +374,9 @@ class PG2400PClient:
         self.requests_made = 0
         self._telemetry_descriptions: dict[str, str] | None = None
         self._last_telemetry: TelemetrySnapshot | None = None
+        # Boot moment remembered across restarts of Home Assistant (first snapshot only).
+        self._known_boot: float | None = None
+        self._known_counters: dict[str, float] | None = None
         # Last raw values of the slow tier and when each was read; they are
         # carried into every poll that does not read that tier.
         self._slow_values: dict[str, str] = {}
@@ -537,6 +542,7 @@ class PG2400PClient:
             # An oversized reply reboots the adapter, which looks like a timeout
             # or reset here. Do not trust the per-device list sizes any more.
             self._did_count_settled.clear()
+            self._last_did_counts.clear()
             raise
         if status != ERROR_OUT_OF_MEMORY:
             self._raise_on_missing(batch, got)
@@ -656,6 +662,10 @@ class PG2400PClient:
                 raise TokenExpiredError(f"Session token expired on {self.host} and relogin failed")
 
         if status not in accept:
+            if status == ERROR_SESSION_REJECTED:
+                # Another login (web interface, a script) took the adapter's session over:
+                # a token that gets this answer stays useless, so log in again on the next call.
+                self._token = None
             raise ResponseFormatError(f"Operation failed on {self.host} with device error {status}")
 
         return status, values
@@ -776,7 +786,6 @@ class PG2400PClient:
             peers=parse_peers(values, local_mac),
             telemetry=snapshot,
             rebooted=rebooted,
-            slow_read=any(key in values for key in SLOW_TELEMETRY_KEYS),
         )
 
     async def _poll(
@@ -837,6 +846,8 @@ class PG2400PClient:
         self._slow_read_at = slow_read_at
         self._slow_primed = self._slow_primed or read_slow
         self._last_telemetry = snapshot
+        self._known_boot = None
+        self._known_counters = None
         return values, snapshot, rebooted
 
     def _decode(
@@ -856,6 +867,8 @@ class PG2400PClient:
         snapshot = replace(snapshot, key_times=key_times)
         uptime_key = "QOS.STATS.INFO"
         if uptime_key in values:
+            if last is None and self._known_boot is not None:
+                return uptime_from_known_boot(snapshot, self._known_boot, self._known_counters)
             return continue_uptime(last, snapshot)
         if last is not None and last.uptime_seconds is not None:
             # Uptime was not read: it kept growing at the pace of the clock, so
@@ -864,8 +877,15 @@ class PG2400PClient:
             return replace(snapshot, uptime_seconds=last.uptime_seconds + advance)
         return snapshot
 
+    def set_known_boot(
+        self, boot_timestamp: float | None, counters: Mapping[str, float] | None = None
+    ) -> None:
+        """Give the boot moment and counters remembered from an earlier run (first snapshot)."""
+        self._known_boot = boot_timestamp
+        self._known_counters = dict(counters) if counters else None
+
     def invalidate_telemetry_descriptions(self) -> None:
-        """Re-read telemetry column descriptions on the next get_telemetry() call."""
+        """Re-read telemetry column descriptions on the next poll()."""
         self._telemetry_descriptions = None
 
     async def _query_each(self, keys: tuple[str, ...]) -> dict[str, str]:

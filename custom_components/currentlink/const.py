@@ -119,3 +119,6 @@ __all__ = [
 
 # Firmware 1.1.0 Build 20250710 reboots the adapter after roughly this many HTTP requests.
 ADAPTER_REQUEST_LIMIT: Final = 9600
+# Boot moment of the adapter, remembered across restarts of Home Assistant (helpers.storage.Store).
+STORAGE_VERSION: Final = 1
+BOOT_MOMENT_TOLERANCE_SECONDS: Final = 60.0

@@ -216,8 +216,6 @@ class PollResult:
     telemetry: TelemetrySnapshot
     # The adapter rebooted since the previous poll.
     rebooted: bool = False
-    # The slow tier (rarely changing keys) was read in this poll.
-    slow_read: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -317,6 +315,49 @@ def continue_uptime(prev: TelemetrySnapshot | None, curr: TelemetrySnapshot) -> 
     if wraps and advance > elapsed + UPTIME_TOLERANCE_SECONDS:
         return curr  # uptime went back and no whole wrap fits: a new boot
     return replace(curr, uptime_seconds=prev.uptime_seconds + advance)
+
+
+def remembered_counters(snapshot: TelemetrySnapshot) -> dict[str, float]:
+    """Packet and block counters saved with a boot moment: they restart from zero at a boot."""
+    return {
+        key: float(snapshot.g9962_counters[key])
+        for key in _RESET_G9962_COUNTERS
+        if key in snapshot.g9962_counters
+    }
+
+
+def uptime_from_known_boot(
+    snapshot: TelemetrySnapshot,
+    boot_timestamp: float,
+    counters: Mapping[str, float] | None = None,
+) -> TelemetrySnapshot:
+    """Restore whole days of uptime from a boot moment remembered earlier.
+
+    The firmware reports uptime modulo one day, so right after Home Assistant starts, the
+    uptime of an adapter that has been up for days is not known. If the remembered boot
+    moment agrees with the raw value (it differs by whole days, within the tolerance), the
+    remembered moment is still the current boot and gives the true uptime. Otherwise the
+    adapter rebooted since it was saved and the snapshot is returned unchanged.
+
+    A daily scheduled reboot lands on nearly the same time of day, so the moments of two
+    consecutive boots can agree within the tolerance. The counters saved with the boot
+    tell them apart: a counter below its saved value has restarted from zero.
+    """
+    raw = snapshot.uptime_seconds
+    if raw is None:
+        return snapshot
+    if counters and any(
+        key in snapshot.g9962_counters and snapshot.g9962_counters[key] < value
+        for key, value in counters.items()
+    ):
+        return snapshot
+    days = round((snapshot.timestamp - boot_timestamp - raw) / UPTIME_WRAP_SECONDS)
+    if days < 0:
+        return snapshot
+    expected = raw + days * UPTIME_WRAP_SECONDS
+    if abs(snapshot.timestamp - boot_timestamp - expected) > UPTIME_TOLERANCE_SECONDS:
+        return snapshot
+    return replace(snapshot, uptime_seconds=expected)
 
 
 def adapter_rebooted(prev: TelemetrySnapshot, curr: TelemetrySnapshot) -> bool:
@@ -669,5 +710,7 @@ __all__ = [
     "compute_counter_delta",
     "compute_telemetry_interval",
     "continue_uptime",
+    "remembered_counters",
+    "uptime_from_known_boot",
     "decode_telemetry_snapshot",
 ]

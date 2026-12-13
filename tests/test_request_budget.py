@@ -257,8 +257,8 @@ async def test_adapter_reboot_rereads_slow_tier_descriptions_and_static_data(
     hass: HomeAssistant, sample_telemetry_1_dict: dict[str, str]
 ) -> None:
     """Перезагрузку видно по быстрым счётчикам. В том же опросе дочитываются медленные
-    ключи, описания, device_info, порты и LED: 2 + 4 + 4 + 4 = 14 запросов (списки по DID
-    в медленном уровне ещё не устоялись и читаются по одному)."""
+    ключи, описания, device_info, порты, LED, расписание и радиопараметры: 2 + 4 + 4 + 4 + 3 = 17
+    запросов (списки по DID в медленном уровне ещё не устоялись и читаются по одному)."""
     coordinator, session = await _setup(hass, sample_telemetry_1_dict)
     await coordinator.async_config_entry_first_refresh()
     session.take()
@@ -269,7 +269,10 @@ async def test_adapter_reboot_rereads_slow_tier_descriptions_and_static_data(
     await coordinator.async_refresh()
 
     log = session.take()
-    assert len(log) == 14, log
+    assert len(log) == 17, log
+    assert any(
+        "get qos" in r for r in log
+    )  # радиопараметры перечитаны: их могли сменить на адаптере
     assert len(_desc_requests(log)) == len(TELEMETRY_DESC_KEYS)
     read = {key for r in log if r.startswith("GET ") for key in r.removeprefix("GET ").split(",")}
     assert set(SLOW_TELEMETRY_KEYS) <= read
@@ -795,13 +798,11 @@ async def test_unprimed_client_reads_slow_tier_even_when_not_asked(
     assert slow_key in SLOW_TELEMETRY_KEYS
 
     first = await client.poll(local_mac=TEST_MAC, slow=False)
-    assert first.slow_read is True
     assert slow_key in first.telemetry.key_times
     read_at = first.telemetry.key_times[slow_key]
 
     with patch.object(client_module.time, "time", return_value=read_at + 600):
         second = await client.poll(local_mac=TEST_MAC, slow=False)
-    assert second.slow_read is False
     assert second.telemetry.key_times[slow_key] == read_at
     assert second.telemetry.timestamp != read_at
 
@@ -910,19 +911,25 @@ async def test_requests_since_boot_restarts_after_a_detected_reboot(
     перезагрузки адаптера (запросы самого опроса с перезагрузкой не теряются)."""
     coordinator, session = await _setup(hass, sample_telemetry_1_dict)
     await coordinator.async_config_entry_first_refresh()
-    assert coordinator.data.requests_since_boot == 21
+    # Запросы до запуска интеграции оцениваются по uptime адаптера и интервалу опроса:
+    # 2 запроса на опрос и ~6 лишних в час на медленный уровень.
+    uptime = coordinator.data.telemetry.uptime_seconds
+    assert uptime
+    before_start = int(uptime / 300 * 2 + uptime / 3600 * 6)
+    assert before_start > 0
+    assert coordinator.data.requests_since_boot == 21 + before_start
     session.take()
     await _second_poll(coordinator, session)
-    assert coordinator.data.requests_since_boot == 25
+    assert coordinator.data.requests_since_boot == 25 + before_start
 
     session.set_uptime_ms(3_700_000)
     await coordinator.async_refresh()
-    assert coordinator.data.requests_since_boot == 27
+    assert coordinator.data.requests_since_boot == 27 + before_start
 
     session.reboot(uptime_ms=5_000)
     await coordinator.async_refresh()
-    # Опрос с перезагрузкой стоит 14 запросов и целиком относится к новой загрузке.
-    assert coordinator.data.requests_since_boot == 14
+    # Опрос с перезагрузкой стоит 17 запросов и целиком относится к новой загрузке.
+    assert coordinator.data.requests_since_boot == 17
     session.set_uptime_ms(305_000)
     await coordinator.async_refresh()
-    assert coordinator.data.requests_since_boot == 16
+    assert coordinator.data.requests_since_boot == 19

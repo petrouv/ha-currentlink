@@ -8,6 +8,7 @@ from .errors import ResponseFormatError
 
 # TP-Link PG2400P protocol status codes
 ERROR_SUCCESS = "000"
+ERROR_SESSION_REJECTED = "003"  # another session holds the adapter; the token no longer works
 ERROR_TOKEN_INVALID = "004"
 ERROR_SESSION_WARMUP = "004"
 ERROR_INVALID_PASSWORD = "006"
